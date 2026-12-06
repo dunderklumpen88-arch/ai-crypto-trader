@@ -42,36 +42,65 @@ except Exception as exc:
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "46.0.0-quality-first-paper"
+APP_VERSION = "47.0.0-swing-pullback-paper"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
+# --- Konto och risk ---------------------------------------------------------
 START_BALANCE_SEK = float(os.getenv("START_BALANCE_SEK", "1000"))
 MAX_TRADE_SEK = float(os.getenv("MAX_TRADE_SEK", "100"))
 MAX_POSITION_SEK = float(os.getenv("MAX_POSITION_SEK", "150"))
 MAX_TOTAL_LOSS_SEK = float(os.getenv("MAX_TOTAL_LOSS_SEK", "250"))
 MAX_DAILY_LOSS_SEK = float(os.getenv("MAX_DAILY_LOSS_SEK", "50"))
 MAX_OPEN_POSITIONS = int(os.getenv("MAX_OPEN_POSITIONS", "3"))
-FEE_RATE = float(os.getenv("FEE_RATE", "0.005"))
-ESTIMATED_SPREAD_SLIPPAGE_PCT = float(os.getenv("ESTIMATED_SPREAD_SLIPPAGE_PCT", "0.20"))
-MIN_CONFIDENCE = int(os.getenv("MIN_CONFIDENCE", "68"))
-INTERVAL_SECONDS = max(300, int(os.getenv("AUTO_INTERVAL_SECONDS", "300")))
-STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "1.8"))
-TRAILING_STOP_PCT = float(os.getenv("TRAILING_STOP_PCT", "1.5"))
-COOLDOWN_SECONDS = max(3600, int(os.getenv("COOLDOWN_SECONDS", "3600")))
-MIN_HOLD_SECONDS = int(os.getenv("MIN_HOLD_SECONDS", "600"))
-TREND_EXIT_CONFIRMATIONS = max(1, int(os.getenv("TREND_EXIT_CONFIRMATIONS", "2")))
-MAX_WEAK_HOLD_SECONDS = max(1800, int(os.getenv("MAX_WEAK_HOLD_SECONDS", "14400")))
-# Round-trip fees + estimated spread/slippage + a small net-profit buffer.
-MIN_NET_EXIT_PCT = FEE_RATE * 200 + ESTIMATED_SPREAD_SLIPPAGE_PCT + 0.25
-TRAIL_ACTIVATION_PCT = float(os.getenv("TRAIL_ACTIVATION_PCT", "2.0"))
-MAX_SCAN_MARKETS = max(5, min(30, int(os.getenv("MAX_SCAN_MARKETS", "20"))))
-MARKET_DISCOVERY_CACHE_SECONDS = max(300, int(os.getenv("MARKET_DISCOVERY_CACHE_SECONDS", "1800")))
-MIN_24H_QUOTE_VOLUME_USD = max(0.0, float(os.getenv("MIN_24H_QUOTE_VOLUME_USD", "500000")))
+# Andel av kapitalet som får förloras om stoppen slår till (före takbeloppen ovan).
+RISK_PER_TRADE_PCT = float(os.getenv("RISK_PER_TRADE_PCT", "1.0"))
+
+# --- Kostnader -------------------------------------------------------------
+FEE_RATE = float(os.getenv("FEE_RATE", "0.005"))  # per sida
+ESTIMATED_SPREAD_SLIPPAGE_PCT = float(os.getenv("ESTIMATED_SPREAD_SLIPPAGE_PCT", "0.20"))  # tur och retur
+ROUND_TRIP_COST_PCT = FEE_RATE * 200 + ESTIMATED_SPREAD_SLIPPAGE_PCT
+# Kept for backwards-compatible status fields.
+MIN_NET_EXIT_PCT = ROUND_TRIP_COST_PCT
+
+# --- Strategi: trendföljande köp på rekyl, 1-timmesljus --------------------
+# v47: 5-minutersljus + stopp på ~1,2 % gav förluster som var ~6 ggr större än
+# vinsterna efter avgifter. Nu: långsammare tidsram, bredare ATR-stopp och
+# vinster som får löpa (trailing stop), så att en vinst är större än en förlust.
+CANDLE_SECONDS = 3600
+DAILY_CANDLE_SECONDS = 86400
+INTERVAL_SECONDS = max(300, int(os.getenv("AUTO_INTERVAL_SECONDS", "900")))
+PULLBACK_RSI = float(os.getenv("PULLBACK_RSI", "42"))
+MAX_ENTRY_RSI = float(os.getenv("MAX_ENTRY_RSI", "65"))
+MAX_EXTENSION_ATR = float(os.getenv("MAX_EXTENSION_ATR", "0.75"))
+STOP_ATR_MULT = float(os.getenv("STOP_ATR_MULT", "2.0"))
+MIN_STOP_PCT = float(os.getenv("MIN_STOP_PCT", "3.0"))
+MAX_STOP_PCT = float(os.getenv("MAX_STOP_PCT", "8.0"))
+MAX_COST_SHARE_OF_STOP = float(os.getenv("MAX_COST_SHARE_OF_STOP", "0.4"))
+BREAKEVEN_AT_R = float(os.getenv("BREAKEVEN_AT_R", "1.0"))
+TRAIL_START_R = float(os.getenv("TRAIL_START_R", "1.5"))
+TRAIL_ATR_MULT = float(os.getenv("TRAIL_ATR_MULT", "3.0"))
+MAX_HOLD_HOURS = float(os.getenv("MAX_HOLD_HOURS", "120"))
+COOLDOWN_SECONDS = max(3600, int(os.getenv("COOLDOWN_SECONDS", "21600")))
+
+# Legacy names still shown in the dashboard/status.
+STOP_LOSS_PCT = MIN_STOP_PCT
+TRAILING_STOP_PCT = TRAIL_ATR_MULT
+TRAIL_ACTIVATION_PCT = TRAIL_START_R
+MIN_CONFIDENCE = int(os.getenv("MIN_CONFIDENCE", "0"))
+
+# --- Marknader -------------------------------------------------------------
+MAX_SCAN_MARKETS = max(5, min(30, int(os.getenv("MAX_SCAN_MARKETS", "12"))))
+MARKET_DISCOVERY_CACHE_SECONDS = max(300, int(os.getenv("MARKET_DISCOVERY_CACHE_SECONDS", "3600")))
+MIN_24H_QUOTE_VOLUME_USD = max(0.0, float(os.getenv("MIN_24H_QUOTE_VOLUME_USD", "5000000")))
+
+# --- Lagring ---------------------------------------------------------------
+# Render Free har ett tillfälligt filsystem: /tmp töms vid varje omstart,
+# deploy och insomning. Sätt DATABASE_URL (Postgres) för att behålla historiken.
 STATE_FILE = os.getenv("STATE_FILE", "/tmp/ai_trader_paper_state.json")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 PRODUCT_SUFFIX = "-USD"
-CANDLE_SECONDS = 300
-CANDLE_LIMIT = 120
+CANDLE_LIMIT = 300
 BASE_SYMBOLS = [
     # Endast de mest likvida för hög kvalitet
     "BTC", "ETH", "SOL", "XRP", "ADA", "LINK", "AVAX", "DOT",
@@ -224,17 +253,49 @@ def default_state() -> dict[str, Any]:
     }
 
 
+def _db_connect():
+    import psycopg  # provided by psycopg[binary] in requirements.txt
+    return psycopg.connect(DATABASE_URL, connect_timeout=10, autocommit=True)
+
+
+def _db_load() -> dict[str, Any] | None:
+    with _db_connect() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS bot_state (id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now())")
+        row = conn.execute("SELECT data FROM bot_state WHERE id = 1").fetchone()
+    if row and row[0]:
+        data = json.loads(row[0])
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def _db_save(payload: str) -> None:
+    with _db_connect() as conn:
+        conn.execute(
+            "INSERT INTO bot_state (id, data, updated_at) VALUES (1, %s, now()) "
+            "ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+            (payload,),
+        )
+
+
 def load_state() -> dict[str, Any]:
     base = default_state()
-    try:
-        with open(STATE_FILE, "r", encoding="utf-8") as f:
-            saved = json.load(f)
-        if isinstance(saved, dict):
-            base.update(saved)
-    except FileNotFoundError:
-        pass
-    except Exception as exc:
-        log.warning("Could not load paper state: %s", exc)
+    saved = None
+    if DATABASE_URL:
+        try:
+            saved = _db_load()
+            log.info("Paper state loaded from Postgres: %s", "found" if saved else "empty")
+        except Exception as exc:
+            log.warning("Could not load paper state from Postgres: %s", exc)
+    if saved is None:
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            log.warning("Could not load paper state: %s", exc)
+    if isinstance(saved, dict):
+        base.update(saved)
     for key, fallback in (("positions", {}), ("trades", []), ("equity_history", []), ("last_trade_at", {})):
         if not isinstance(base.get(key), type(fallback)):
             base[key] = fallback
@@ -247,13 +308,19 @@ state = load_state()
 
 
 def save_state() -> None:
+    payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    if DATABASE_URL:
+        try:
+            _db_save(payload)
+        except Exception as exc:
+            log.warning("Could not save paper state to Postgres: %s", exc)
     try:
         directory = os.path.dirname(STATE_FILE)
         if directory:
             os.makedirs(directory, exist_ok=True)
         tmp = STATE_FILE + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+            f.write(payload)
         os.replace(tmp, STATE_FILE)
     except Exception as exc:
         log.warning("Could not save paper state: %s", exc)
@@ -385,18 +452,25 @@ def get_available_symbols(force: bool = False) -> list[str]:
         return SYMBOLS
 
 
-def get_candles(symbol: str) -> list[list[float]]:
+_daily_cache: dict[str, Any] = {}
+
+
+def get_candles(symbol: str, granularity: int = CANDLE_SECONDS) -> list[list[float]]:
+    """Closed Coinbase candles, oldest first: [time, low, high, open, close, volume]. The candle that is still forming is dropped, so signals never change mid-candle and every decision uses finished data only. """
     product = urllib.parse.quote(symbol + PRODUCT_SUFFIX, safe="-")
     raw = public_get(
-        f"https://api.exchange.coinbase.com/products/{product}/candles?granularity={CANDLE_SECONDS}"
+        f"https://api.exchange.coinbase.com/products/{product}/candles?granularity={granularity}"
     )
     rows = []
-    for row in reversed(raw if isinstance(raw, list) else []):
+    for row in raw if isinstance(raw, list) else []:
         if isinstance(row, list) and len(row) >= 6:
             try:
                 rows.append([float(x) for x in row[:6]])
             except (TypeError, ValueError):
                 continue
+    rows.sort(key=lambda r: r[0])
+    now = time.time()
+    rows = [r for r in rows if r[0] + granularity <= now]
     return rows[-CANDLE_LIMIT:]
 
 
@@ -410,287 +484,151 @@ def ema(values: list[float], period: int) -> list[float]:
     return out
 
 
-def rsi(values: list[float], period: int = 14) -> float | None:
+def rsi_series(values: list[float], period: int = 14) -> list[float | None]:
+    """Wilder RSI for every bar (None until enough data)."""
+    out: list[float | None] = [None] * len(values)
     if len(values) <= period:
-        return None
+        return out
     changes = [values[i] - values[i - 1] for i in range(1, len(values))]
-    gains = [max(x, 0.0) for x in changes]
-    losses = [max(-x, 0.0) for x in changes]
-    avg_gain = sum(gains[:period]) / period
-    avg_loss = sum(losses[:period]) / period
+    avg_gain = sum(max(x, 0.0) for x in changes[:period]) / period
+    avg_loss = sum(max(-x, 0.0) for x in changes[:period]) / period
+
+    def _value(g: float, l: float) -> float:
+        if l == 0:
+            return 100.0 if g else 50.0
+        return 100.0 - 100.0 / (1.0 + g / l)
+
+    out[period] = _value(avg_gain, avg_loss)
     for i in range(period, len(changes)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
-    if avg_loss == 0:
-        return 100.0 if avg_gain else 50.0
-    return 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
+        avg_gain = (avg_gain * (period - 1) + max(changes[i], 0.0)) / period
+        avg_loss = (avg_loss * (period - 1) + max(-changes[i], 0.0)) / period
+        out[i + 1] = _value(avg_gain, avg_loss)
+    return out
+
+
+def rsi(values: list[float], period: int = 14) -> float | None:
+    series = rsi_series(values, period)
+    return series[-1] if series else None
 
 
 def pct_change(new: float, old: float) -> float:
     return (new / old - 1.0) * 100.0 if old else 0.0
 
 
+def atr_abs(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> float:
+    trs = [
+        max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
+        for i in range(1, len(closes))
+    ]
+    if not trs:
+        return 0.0
+    value = sum(trs[:period]) / min(period, len(trs))
+    for tr in trs[period:]:
+        value = (value * (period - 1) + tr) / period
+    return value
 
-def approx_adx(highs, lows, closes, period=14):
-    """Simple directional movement approximation for trend strength."""
-    if len(closes) < period + 1:
-        return 20.0
-    plus_dm = []
-    minus_dm = []
-    trs = []
-    for i in range(1, len(closes)):
-        up = highs[i] - highs[i-1]
-        down = lows[i-1] - lows[i]
-        plus_dm.append(up if up > down and up > 0 else 0)
-        minus_dm.append(down if down > up and down > 0 else 0)
-        tr = max(highs[i]-lows[i], abs(highs[i]-closes[i-1]), abs(lows[i]-closes[i-1]))
-        trs.append(tr)
-    def smooth(vals):
-        if not vals:
-            return 0
-        s = sum(vals[:period])
-        for v in vals[period:]:
-            s = (s * (period-1) + v) / period
-        return s
-    atr = smooth(trs)
-    plus = smooth(plus_dm)
-    minus = smooth(minus_dm)
-    if atr == 0:
-        return 20.0
-    pdi = 100 * plus / atr
-    mdi = 100 * minus / atr
-    dx = 100 * abs(pdi - mdi) / (pdi + mdi) if (pdi + mdi) > 0 else 0
-    return min(50, max(10, dx))  # rough ADX-like
 
-def analyze_market(symbol: str, market_context: dict[str, Any] | None = None, cryptoquant_context: dict[str, Any] | None = None, sentiment_context: dict[str, Any] | None = None, macro_context: dict[str, Any] | None = None) -> dict[str, Any]:
+def daily_trend(symbol: str) -> dict[str, Any]:
+    """Daily regime: close above a rising 50-day EMA. Cached for one hour."""
+    cached = _daily_cache.get(symbol)
+    if cached and time.time() - cached["at"] < 3600:
+        return cached["data"]
+    rows = get_candles(symbol, DAILY_CANDLE_SECONDS)
+    closes = [r[4] for r in rows]
+    if len(closes) < 60:
+        data = {"ok": False, "reason": f"för lite dagsdata ({len(closes)} dagar)", "samples": len(closes)}
+    else:
+        e50 = ema(closes, 50)
+        rising = e50[-1] > e50[-6]
+        above = closes[-1] > e50[-1]
+        data = {
+            "ok": bool(rising and above),
+            "close": closes[-1], "ema50": round(e50[-1], 10),
+            "ema50_rising": rising, "close_above_ema50": above,
+            "reason": "dagstrend upp" if rising and above else "dagstrenden är inte uppåtriktad",
+            "samples": len(closes),
+        }
+    _daily_cache[symbol] = {"at": time.time(), "data": data}
+    return data
+
+
+def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Trend-following pullback entry on closed 1h candles. Buy only when (1) BTC and the coin are in a daily uptrend, (2) the 1h trend is up, (3) price has recently pulled back (RSI dipped) and (4) is turning up again, without being stretched far above the 20 EMA. Every entry gets an ATR-based stop so losses are bounded and winners can run with a trail. """
     candles = get_candles(symbol)
-    if len(candles) < 55:
+    if len(candles) < 100:
         raise RuntimeError(f"not_enough_candles:{len(candles)}")
     closes = [c[4] for c in candles]
     highs = [c[2] for c in candles]
     lows = [c[1] for c in candles]
     volumes = [c[5] for c in candles]
     price = closes[-1]
-    e9, e21, e50 = ema(closes, 9), ema(closes, 21), ema(closes, 50)
-    rv = rsi(closes)
-    mom15 = pct_change(price, closes[-4])
-    mom1h = pct_change(price, closes[-13])
-    trend_up = e9[-1] > e21[-1] and price > e21[-1]
-    trend_down = e9[-1] < e21[-1] and price < e21[-1]
-    medium_up = e21[-1] > e50[-1]
-    ranges = [
-        max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
-        for i in range(1, len(candles))
-    ]
-    recent = ranges[-14:]
-    atr_pct = (sum(recent) / max(1, len(recent)) / price * 100) if price else 0.0
-    adx_val = approx_adx(highs, lows, closes)
-    recent_vol = sum(volumes[-5:]) / 5
-    prior_vol = sum(volumes[-20:-5]) / max(1, len(volumes[-20:-5]))
+
+    e20, e50 = ema(closes, 20), ema(closes, 50)
+    rsis = rsi_series(closes)
+    rv = rsis[-1]
+    recent_rsi = [x for x in rsis[-9:-1] if x is not None]
+    recent_rsi_min = min(recent_rsi) if recent_rsi else 50.0
+    atr = atr_abs(highs, lows, closes)
+    atr_pct = atr / price * 100 if price else 0.0
+    recent_vol = sum(volumes[-6:]) / 6
+    prior_vol = sum(volumes[-30:-6]) / max(1, len(volumes[-30:-6]))
     vol_ratio = recent_vol / prior_vol if prior_vol > 0 else 1.0
 
-    score, reasons = 50, []
-    if trend_up:
-        score += 18; reasons.append("kort trend upp")
-    elif trend_down:
-        score -= 18; reasons.append("kort trend ned")
-    if medium_up:
-        score += 12; reasons.append("medellång trend upp")
-    else:
-        score -= 8; reasons.append("medellång trend svag")
-    if mom15 > 0.10:
-        score += 8; reasons.append("positivt momentum 15 min")
-    elif mom15 < -0.15:
-        score -= 8; reasons.append("negativt momentum 15 min")
-    if mom1h > 0.20:
-        score += 10; reasons.append("positivt momentum 1 timme")
-    elif mom1h < -0.30:
-        score -= 10; reasons.append("negativt momentum 1 timme")
-    if rv is not None:
-        if 48 <= rv <= 67:
-            score += 8; reasons.append("RSI bekräftar momentum")
-        elif rv >= 70:
-            score -= 12; reasons.append("RSI överköpt")
-        elif rv <= 30:
-            score -= 5; reasons.append("RSI översåld")
-    if vol_ratio >= 1.15:
-        score += 6; reasons.append("volymen ökar")
-    elif vol_ratio < 0.35:
-        score -= 5; reasons.append("låg relativ volym")
-    if atr_pct > 3.5:
-        score -= 12; reasons.append("hög volatilitet")
-    if adx_val < 22:
-        score -= 15; reasons.append("svag trend (låg ADX-liknande)")
-    elif adx_val > 30:
-        score += 8; reasons.append("stark trend (hög ADX-liknande)")
+    stop_pct = max(MIN_STOP_PCT, min(MAX_STOP_PCT, STOP_ATR_MULT * atr_pct))
+    coin_daily = daily_trend(symbol)
+    btc_ok = bool((btc_regime or {}).get("ok")) if symbol != "BTC" else bool(coin_daily.get("ok"))
 
-    advanced = {"score_adjustment": 0, "reasons": [], "indicators": {}}
-    if analyze_advanced is not None:
-        try:
-            advanced_candles = [
-                {"time": int(c[0]), "low": c[1], "high": c[2], "open": c[3], "close": c[4], "volume": c[5]}
-                for c in candles
-            ]
-            advanced = analyze_advanced(advanced_candles, fx=1.0, current_price_sek=price)
-            adjustment = int(max(-3, min(3, float(advanced.get("score_adjustment", 0) or 0))))
-            score += adjustment * 3
-            if adjustment:
-                reasons.extend(advanced.get("reasons", [])[:3])
-        except Exception as exc:
-            advanced = {"score_adjustment": 0, "reasons": [f"Avancerad analysfel: {str(exc)[:100]}"], "indicators": {}}
-
-    market_filter = {"status": "unavailable", "veto_buy": False, "reason": "Marknadsfilter saknas"}
-    if market_filter_for_symbol is not None:
-        try:
-            market_filter = market_filter_for_symbol(symbol, market_context)
-        except Exception as exc:
-            market_filter = {"status": "error", "veto_buy": False, "reason": str(exc)[:120]}
-
-    # Active ensemble: use the actual indicator names returned by worker.py.
-    indicators = advanced.get("indicators", {}) or {}
-    macd_positive = (
-        indicators.get("macd_histogram_rising") is True
-        and float(indicators.get("macd_histogram", 0) or 0) > 0
-    )
-    aligned_up = indicators.get("multi_timeframe_aligned_up") is True
-    if macd_positive:
-        score += 4
-        reasons.append("MACD bekräftar förbättrat momentum")
-    if aligned_up:
-        score += 4
-        reasons.append("15m och 1h bekräftar upptrend")
-
-    # CryptoQuant is a small BTC derivatives overlay for the whole market.
-    # It cannot bypass the existing technical, cost or BTC/ETH entry filters.
-    cq_adjustment = 0
-    if cryptoquant_context and cryptoquant_context.get("available"):
-        cq_adjustment = int(max(-3, min(3, cryptoquant_context.get("score_adjustment", 0) or 0)))
-        score += cq_adjustment * 2
-        if cq_adjustment:
-            reasons.extend(cryptoquant_context.get("reasons", [])[:3])
-
-    # Independent quant/statistics agent: bounded overlay, never a standalone trigger.
-    quant = quantitative_signal(closes, volumes) if quantitative_signal else {"status": "unavailable", "score_adjustment": 0}
-    backtest = walk_forward_diagnostics(closes, fee_pct=FEE_RATE * 100, slippage_pct=ESTIMATED_SPREAD_SLIPPAGE_PCT / 2) if walk_forward_diagnostics else {"status": "unavailable"}
-    quant_adjustment = int(max(-3, min(2, quant.get("score_adjustment", 0) or 0)))
-    score += quant_adjustment * 2
-    if quant_adjustment:
-        reasons.append("Kvantagent: statistisk avvik/volym bekräftar eller varnar")
-
-    # Headline sentiment is cached and weakly weighted; no headline can create a buy alone.
-    sentiment_adj = sentiment_adjustment(sentiment_context) if sentiment_adjustment else 0
-    score += sentiment_adj * 2
-    if sentiment_adj:
-        reasons.append("Sentimentagent: nyhetsrubriker ger " + ("positiv" if sentiment_adj > 0 else "negativ") + " ton")
-
-    # Closed-trade feedback: small, sample-gated adjustment per coin.
-    # It learns only from completed PAPER sells and is deliberately capped.
-    learning = state.setdefault("symbol_learning", {}).get(symbol, {})
-    outcomes = learning.get("outcomes", []) if isinstance(learning, dict) else []
-    learning_adjustment = 0
-    if len(outcomes) >= 8:
-        recent = outcomes[-30:]
-        win_rate = sum(1 for x in recent if float(x.get("pnl_sek", 0)) > 0) / len(recent)
-        avg_pnl = sum(float(x.get("pnl_sek", 0)) for x in recent) / len(recent)
-        if win_rate >= 0.65 and avg_pnl > 0:
-            learning_adjustment = 2
-            reasons.append(f"Lärande: {symbol} har positiv historisk PAPER-statistik")
-        elif win_rate <= 0.35 and avg_pnl < 0:
-            learning_adjustment = -4
-            reasons.append(f"Lärande: {symbol} har svag historisk PAPER-statistik")
-        score += learning_adjustment
-
-    score = max(0, min(100, int(score)))
-    cost_hurdle = MIN_NET_EXIT_PCT
-    # Expected move is a rough filter, not a prediction or profit guarantee.
-    estimated_move = max(0.0, mom15 * 1.35 + mom1h * 0.20 + atr_pct * 0.30)
-
-    # A held position can be sold on a genuine down signal even when a new
-    # entry would not clear the estimated transaction-cost hurdle.
-    sell_ready = (
-        trend_down
-        and mom1h < -0.05
-        and (score <= 48 or indicators.get("macd_cross_down") is True)
-    )
-    # Quality-first entry: descriptive confidence and the rough expected-move
-    # estimate are diagnostics, not hard gates. Require a coherent cluster of
-    # independent signals instead of one arbitrary score threshold.
-    indicators_down = indicators.get("multi_timeframe_aligned_down") is True
-    confirmations = {
-        "short_trend_up": bool(trend_up),
-        "medium_trend_up": bool(medium_up),
-        "macd_improving": bool(macd_positive),
-        "positive_momentum": bool(mom15 > 0 and mom1h > 0),
+    conditions = {
+        "btc_daily_uptrend": btc_ok,
+        "coin_daily_uptrend": bool(coin_daily.get("ok")),
+        "hourly_uptrend": bool(e20[-1] > e50[-1] and price > e50[-1] and e50[-1] > e50[-6]),
+        "recent_pullback": recent_rsi_min <= PULLBACK_RSI,
+        "turning_up": bool(price > highs[-2] and rv is not None and rv > recent_rsi_min + 5),
+        "not_extended": (price - e20[-1]) <= MAX_EXTENSION_ATR * atr,
+        "rsi_not_hot": rv is not None and rv <= MAX_ENTRY_RSI,
+        "costs_small_vs_risk": ROUND_TRIP_COST_PCT <= MAX_COST_SHARE_OF_STOP * stop_pct,
     }
-    confirmation_count = sum(confirmations.values())
-    trend_confirmed = trend_up or medium_up or (macd_positive and mom1h > 0)
-    rsi_ok = (rv if rv is not None else 50) < 72
-    volatility_ok = atr_pct <= 5.0
-    liquidity_ok = vol_ratio >= 0.20
-    expected_net = max(0.0, mom15 * 0.8 + mom1h * 0.4) - (FEE_RATE * 200 + ESTIMATED_SPREAD_SLIPPAGE_PCT + 0.3)
-    buy_ready = (
-        confirmation_count >= 3
-        and trend_confirmed
-        and medium_up
-        and not indicators_down
-        and rsi_ok
-        and volatility_ok
-        and liquidity_ok
-        and score >= MIN_CONFIDENCE
-        and adx_val >= 22
-        and expected_net > 0.4
-        and vol_ratio >= 0.8
-    )
-    if market_filter.get("veto_buy"):
-        buy_ready = False
-    macro_block = bool((macro_context or {}).get("blackout"))
-    if macro_block:
-        buy_ready = False
+    buy_ready = all(conditions.values())
+    trend_broken = bool(price < e50[-1] and e20[-1] < e50[-1])
 
-    if sell_ready:
+    labels = {
+        "btc_daily_uptrend": "BTC är inte i dagsupptrend",
+        "coin_daily_uptrend": "myntet är inte i dagsupptrend",
+        "hourly_uptrend": "ingen upptrend på timnivå",
+        "recent_pullback": "ingen rekyl att köpa på",
+        "turning_up": "rekylen har inte vänt upp än",
+        "not_extended": "priset har dragit iväg för långt",
+        "rsi_not_hot": "RSI för högt",
+        "costs_small_vs_risk": "avgifterna är för stora i förhållande till rörelsen",
+    }
+    reasons = [k.replace("_", " ") for k, ok in conditions.items() if ok]
+    if trend_broken:
         action, block = "SÄLJ", None
-    elif macro_block:
-        action, block = "AVVAKTA", "makroekonomiskt blackout-fönster aktivt"
-    elif market_filter.get("veto_buy"):
-        action, block = "AVVAKTA", "BTC/ETH visar samstämmig nedtrend"
-    elif indicators_down:
-        action, block = "AVVAKTA", "15m- och 1h-trenden pekar båda nedåt"
-    elif not rsi_ok:
-        action, block = "AVVAKTA", "rörelsen är översträckt; inväntar bättre ingång"
-    elif not liquidity_ok:
-        action, block = "AVVAKTA", "för svag handelsaktivitet för en tillförlitlig ingång"
-    elif not volatility_ok:
-        action, block = "AVVAKTA", "volatiliteten är för hög just nu"
     elif buy_ready:
         action, block = "KÖP", None
     else:
-        missing = [name for name, ok in confirmations.items() if not ok]
-        action, block = "AVVAKTA", "för få samstämmiga köptecken: " + ", ".join(missing[:3])
+        missing = [labels[k] for k, ok in conditions.items() if not ok]
+        action, block = "AVVAKTA", "; ".join(missing[:3])
+    confidence = int(round(100 * sum(conditions.values()) / len(conditions)))
 
     return {
         "symbol": symbol, "product_id": symbol + PRODUCT_SUFFIX, "price_usd": round(price, 10),
-        "signal": action, "confidence": score, "score": score,
+        "signal": action, "confidence": confidence, "score": confidence,
         "rsi_14": round(rv, 2) if rv is not None else None,
-        "ema_9": round(e9[-1], 10), "ema_21": round(e21[-1], 10), "ema_50": round(e50[-1], 10),
-        "momentum_15m_pct": round(mom15, 3), "momentum_1h_pct": round(mom1h, 3),
+        "recent_rsi_min": round(recent_rsi_min, 2),
+        "ema_20": round(e20[-1], 10), "ema_50": round(e50[-1], 10),
+        "momentum_1h_pct": round(pct_change(price, closes[-2]), 3),
+        "momentum_15m_pct": round(pct_change(price, closes[-5]), 3),  # legacy key: 4h change
         "atr_pct": round(atr_pct, 3), "volume_ratio": round(vol_ratio, 2),
-        "estimated_move_pct": round(estimated_move, 3), "cost_hurdle_pct": round(cost_hurdle, 3),
-        "entry_quality": {"confirmations": confirmations, "confirmation_count": confirmation_count,
-                          "cost_estimate_is_diagnostic_only": True},
-        "advanced_score_adjustment": advanced.get("score_adjustment", 0),
-        "advanced_indicators": advanced.get("indicators", {}), "market_filter": market_filter,
-        "cryptoquant_score_adjustment": cq_adjustment,
-        "quant_score_adjustment": quant_adjustment, "quant_diagnostics": quant,
-        "backtest_diagnostics": backtest,
-        "sentiment_score": (sentiment_context or {}).get("score"), "sentiment_adjustment": sentiment_adj,
-        "macro_blackout": macro_block,
-        "learning_score_adjustment": learning_adjustment,
-        "learning_closed_trades": len(outcomes),
-        "cryptoquant_status": (cryptoquant_context or {}).get("status", "not_available"),
-        "reasons": reasons, "reason": "; ".join(reasons) if reasons else "ingen tydlig signal",
-        "block_reason": block, "data_source": "Coinbase public candles + technical ensemble + CryptoQuant overlay",
-        "timeframe": "5 min candles; momentum 15 min / 1 timme; BTC/ETH regime filter", "updated_at": utc_now(),
+        "stop_pct": round(stop_pct, 3), "round_trip_cost_pct": round(ROUND_TRIP_COST_PCT, 3),
+        "trend_broken": trend_broken,
+        "conditions": conditions, "daily_trend": coin_daily,
+        "reasons": reasons, "reason": "; ".join(reasons) if reasons else "inga villkor uppfyllda",
+        "block_reason": block,
+        "data_source": "Coinbase public candles (closed 1h + 1d)",
+        "timeframe": "1h-ljus, dagstrend som filter", "updated_at": utc_now(),
     }
+
 def equity_snapshot() -> dict[str, Any]:
     fx, fx_live = get_fx_usd_sek()
     values = {}
@@ -718,11 +656,14 @@ def check_day() -> None:
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     if state.get("day_key") != today:
         state["day_key"] = today
-        state["day_start_equity_sek"] = equity_snapshot()["equity_sek"]
-        state["risk_halt"] = False
+        equity = equity_snapshot()["equity_sek"]
+        state["day_start_equity_sek"] = equity
+        # The daily halt resets each day; the total-loss halt does not.
+        total_loss = float(state.get("starting_balance_sek", START_BALANCE_SEK)) - equity
+        state["risk_halt"] = total_loss >= MAX_TOTAL_LOSS_SEK
 
 
-def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: str) -> tuple[bool, str]:
+def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: str, stop_pct: float | None = None, atr_pct: float | None = None) -> tuple[bool, str]:
     if REAL_ORDERS_ENABLED or MODE != "PAPER ONLY":
         return False, "Säkerhetsstopp: endast PAPER ONLY tillåts"
     if symbol in state.get("positions", {}):
@@ -740,17 +681,21 @@ def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: s
         return False, "ogiltigt pris"
     price_sek = market_price_sek * (1 + (ESTIMATED_SPREAD_SLIPPAGE_PCT / 2) / 100.0)
     qty = amount / price_sek
+    stop_pct = float(stop_pct if stop_pct else MIN_STOP_PCT)
     state["cash_sek"] = float(state.get("cash_sek", 0)) - total
     state["fees_paid_sek"] = float(state.get("fees_paid_sek", 0)) + fee
     state.setdefault("positions", {})[symbol] = {
         "quantity": qty, "cost_sek": amount + fee, "entry_price_sek": price_sek,
         "high_water_price_sek": price_sek, "last_value_sek": amount, "opened_at": utc_now(),
+        "stop_pct": stop_pct, "atr_pct": float(atr_pct or stop_pct / STOP_ATR_MULT),
+        "stop_price_sek": price_sek * (1 - stop_pct / 100.0),
     }
     state.setdefault("last_trade_at", {})[symbol] = time.time()
     state.setdefault("trades", []).append({
         "time": utc_now(), "symbol": symbol, "side": "BUY", "price_sek": round(price_sek, 6),
         "quantity": qty, "gross_sek": round(amount, 2), "fee_sek": round(fee, 2),
         "realized_pnl_sek": 0.0, "reason": reason, "automatic": reason.startswith("paper_auto"),
+        "stop_pct": round(stop_pct, 3),
     })
     return True, "simulerat köp registrerat"
 
@@ -804,20 +749,16 @@ def dashboard_signals(signals: list[dict[str, Any]], errors: list[dict[str, str]
 
 def run_scan() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     signals, errors = [], []
-    market_context = None
-    cryptoquant_context = collect_cryptoquant_context()
-    sentiment_context = collect_sentiment() if collect_sentiment else {"status": "unavailable", "score": 0}
-    macro_context = macro_status() if macro_status else {"blackout": False, "status": "unavailable"}
     symbols = get_available_symbols()
-    if collect_market_signals is not None:
-        try:
-            market_context = collect_market_signals()
-        except Exception as exc:
-            errors.append({"symbol": "BTC/ETH_INTEL", "error": str(exc)[:180]})
+    try:
+        btc_regime = daily_trend("BTC")
+    except Exception as exc:
+        btc_regime = {"ok": False, "reason": f"BTC-dagsdata saknas: {str(exc)[:120]}"}
+        errors.append({"symbol": "BTC_REGIME", "error": str(exc)[:180]})
 
-    # Bounded concurrency keeps a larger market universe practical.
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        futures = {pool.submit(analyze_market, symbol, market_context, cryptoquant_context, sentiment_context, macro_context): symbol for symbol in symbols}
+    # Few workers: Coinbase public endpoints rate-limit bursts.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {pool.submit(analyze_market, symbol, btc_regime): symbol for symbol in symbols}
         for future in as_completed(futures):
             symbol = futures[future]
             try:
@@ -825,14 +766,63 @@ def run_scan() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
             except Exception as exc:
                 errors.append({"symbol": symbol, "error": str(exc)[:180]})
 
-    signals.sort(
-        key=lambda item: (item.get("confidence", 0), item.get("momentum_1h_pct", 0), item.get("volume_ratio", 0)),
-        reverse=True,
-    )
-
+    signals.sort(key=lambda item: (item.get("confidence", 0), item.get("momentum_1h_pct", 0)), reverse=True)
     if not signals:
         raise RuntimeError("Ingen marknadsdata tillgänglig: " + "; ".join(e["symbol"] + ": " + e["error"] for e in errors[:5]))
     return signals, errors
+
+
+def _live_price_usd(symbol: str, fallback: float | None) -> float | None:
+    try:
+        ticker = public_get(f"https://api.exchange.coinbase.com/products/{urllib.parse.quote(symbol + PRODUCT_SUFFIX, safe='-')}/ticker")
+        price = float(ticker["price"])
+        if math.isfinite(price) and price > 0:
+            return price
+    except Exception as exc:
+        log.debug("Ticker unavailable for %s: %s", symbol, exc)
+    return fallback
+
+
+def manage_open_positions(signals: list[dict[str, Any]], fx: float) -> None:
+    """R-based exits: fixed ATR stop, break-even at +1R, ATR trail from +1.5R, trend-break exit and a time stop for trades that go nowhere."""
+    by_symbol = {s["symbol"]: s for s in signals}
+    for symbol, pos in list(state.get("positions", {}).items()):
+        s = by_symbol.get(symbol)
+        price_usd = _live_price_usd(symbol, s["price_usd"] if s else None)
+        if not price_usd:
+            continue
+        current = price_usd * fx
+        entry = float(pos.get("entry_price_sek", current))
+        stop_pct = float(pos.get("stop_pct", MIN_STOP_PCT))
+        r_unit = entry * stop_pct / 100.0
+        stop_price = float(pos.get("stop_price_sek", entry - r_unit))
+        high = max(float(pos.get("high_water_price_sek", entry)), current)
+        pos["high_water_price_sek"] = high
+        peak_r = (high - entry) / r_unit if r_unit > 0 else 0.0
+
+        if peak_r >= BREAKEVEN_AT_R:
+            stop_price = max(stop_price, entry * (1 + ROUND_TRIP_COST_PCT / 100.0))
+        if peak_r >= TRAIL_START_R:
+            atr_now = float((s or {}).get("atr_pct") or pos.get("atr_pct") or stop_pct / STOP_ATR_MULT)
+            stop_price = max(stop_price, high * (1 - TRAIL_ATR_MULT * atr_now / 100.0))
+        pos["stop_price_sek"] = stop_price
+
+        try:
+            opened_ts = datetime.fromisoformat(str(pos.get("opened_at", "")).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            opened_ts = time.time()
+        held_hours = max(0.0, time.time() - opened_ts) / 3600.0
+        current_r = (current - entry) / r_unit if r_unit > 0 else 0.0
+
+        reason = None
+        if current <= stop_price:
+            reason = "paper_auto_stop_loss" if stop_price < entry else "paper_auto_trailing_stop"
+        elif s and s.get("trend_broken") and held_hours >= 1:
+            reason = "paper_auto_trend_exit"
+        elif held_hours >= MAX_HOLD_HOURS and current_r < 0.5:
+            reason = "paper_auto_time_exit"
+        if reason:
+            sell_paper(symbol, price_usd, fx, reason)
 
 
 def run_cycle() -> dict[str, Any]:
@@ -843,94 +833,36 @@ def run_cycle() -> dict[str, Any]:
         try:
             signals, errors = run_scan()
             fx, _ = get_fx_usd_sek()
-            before = equity_snapshot()
-            total_loss = float(state.get("starting_balance_sek", START_BALANCE_SEK)) - before["equity_sek"]
-            day_loss = float(state.get("day_start_equity_sek", START_BALANCE_SEK)) - before["equity_sek"]
+
+            # Exits first, independent of the risk halt (a halt must never block selling).
+            manage_open_positions(signals, fx)
+
+            snap = equity_snapshot()
+            total_loss = float(state.get("starting_balance_sek", START_BALANCE_SEK)) - snap["equity_sek"]
+            day_loss = float(state.get("day_start_equity_sek", START_BALANCE_SEK)) - snap["equity_sek"]
             if total_loss >= MAX_TOTAL_LOSS_SEK or day_loss >= MAX_DAILY_LOSS_SEK:
+                if not state.get("risk_halt"):
+                    log.warning("Risk stop reached: total_loss=%.2f day_loss=%.2f", total_loss, day_loss)
                 state["risk_halt"] = True
-                state["auto_enabled"] = False
-                log.warning("Risk stop reached: total_loss=%.2f day_loss=%.2f", total_loss, day_loss)
-
-            for s in signals:
-                symbol = s["symbol"]
-                if symbol not in state.get("positions", {}):
-                    continue
-                pos = state["positions"][symbol]
-                current = s["price_usd"] * fx
-                entry = float(pos.get("entry_price_sek", current))
-                high = max(float(pos.get("high_water_price_sek", entry)), current)
-                pos["high_water_price_sek"] = high
-                change = ((current / entry) - 1) * 100 if entry else 0
-                drawdown = ((current / high) - 1) * 100 if high else 0
-                peak_gain = ((high / entry) - 1) * 100 if entry else 0
-                atr = float(s.get("atr_pct", 0) or 0)
-                trail_pct = max(1.2, min(3.0, atr * 1.25 if atr > 0 else TRAILING_STOP_PCT))
-                dynamic_stop = max(1.2, min(2.8, atr * 1.4 if atr > 0 else STOP_LOSS_PCT))
-                stop_hit = change <= -dynamic_stop
-                trail_floor_pct = max(MIN_NET_EXIT_PCT, peak_gain - trail_pct)
-                trail_hit = peak_gain >= TRAIL_ACTIVATION_PCT and change <= trail_floor_pct
-
-                # Count consecutive bearish signals. Unlike the previous version,
-                # a confirmed trend break may close a losing trade; it is not forced
-                # to wait until the position is profitable.
-                bearish_now = s["signal"] == "SÄLJ"
-                if bearish_now:
-                    pos["sell_signal_count"] = int(pos.get("sell_signal_count", 0)) + 1
-                else:
-                    pos["sell_signal_count"] = 0
-                try:
-                    opened_ts = datetime.fromisoformat(
-                        str(pos.get("opened_at", "")).replace("Z", "+00:00")
-                    ).timestamp()
-                except Exception:
-                    opened_ts = time.time()
-                held_seconds = max(0.0, time.time() - opened_ts)
-                confirmed_trend_exit = (
-                    held_seconds >= MIN_HOLD_SECONDS
-                    and int(pos.get("sell_signal_count", 0)) >= TREND_EXIT_CONFIRMATIONS
-                )
-                # Time-based damage control: if a position has been weak for hours
-                # and remains below entry, free the capital instead of holding forever.
-                weak_time_exit = (
-                    held_seconds >= MAX_WEAK_HOLD_SECONDS
-                    and change < MIN_NET_EXIT_PCT
-                    and (s.get("momentum_1h_pct", 0) < 0 or s.get("signal") == "SÄLJ")
-                )
-                if stop_hit or trail_hit or confirmed_trend_exit or weak_time_exit:
-                    reason = (
-                        "paper_auto_stop_loss" if stop_hit
-                        else ("paper_auto_trailing_stop" if trail_hit
-                              else ("paper_auto_weak_time_exit" if weak_time_exit
-                                    else "paper_auto_confirmed_trend_exit"))
-                    )
-                    sell_paper(symbol, s["price_usd"], fx, reason)
 
             if state.get("auto_enabled") and not state.get("risk_halt"):
                 candidates = [s for s in signals if s["signal"] == "KÖP" and s["symbol"] not in state.get("positions", {})]
-                candidates.sort(key=lambda s: (s["confidence"], s["momentum_1h_pct"], s["volume_ratio"]), reverse=True)
+                candidates.sort(key=lambda s: (s["confidence"], -s.get("rsi_14", 50)), reverse=True)
                 for s in candidates:
-                    if len(state.get("positions", {})) >= MAX_OPEN_POSITIONS or state.get("risk_halt"):
+                    if len(state.get("positions", {})) >= MAX_OPEN_POSITIONS:
                         break
                     last = float(state.get("last_trade_at", {}).get(s["symbol"], 0))
                     if time.time() - last < COOLDOWN_SECONDS:
                         continue
-                    snap = equity_snapshot()
-                    loss_total = float(state.get("starting_balance_sek", START_BALANCE_SEK)) - snap["equity_sek"]
-                    loss_day = float(state.get("day_start_equity_sek", START_BALANCE_SEK)) - snap["equity_sek"]
-                    if loss_total >= MAX_TOTAL_LOSS_SEK or loss_day >= MAX_DAILY_LOSS_SEK:
-                        state["risk_halt"] = True
-                        state["auto_enabled"] = False
-                        break
-                    # Risk budget: at most 1% of equity lost at the configured stop distance.
-                    # Existing SEK caps remain stricter where applicable.
-                    risk_equity = max(0.0, float(snap.get("equity_sek", START_BALANCE_SEK)))
-                    stop_fraction = max(0.005, STOP_LOSS_PCT / 100.0)
-                    risk_budget = risk_equity * 0.006
-                    risk_sized_amount = risk_budget / stop_fraction
+                    equity = max(0.0, float(equity_snapshot().get("equity_sek", START_BALANCE_SEK)))
+                    stop_pct = float(s["stop_pct"])
+                    risk_budget = equity * RISK_PER_TRADE_PCT / 100.0
+                    risk_sized_amount = risk_budget / ((stop_pct + ROUND_TRIP_COST_PCT) / 100.0)
                     amount = min(MAX_TRADE_SEK, MAX_POSITION_SEK, risk_sized_amount,
                                  float(state.get("cash_sek", 0)) / (1 + FEE_RATE))
                     if amount >= 10:
-                        buy_paper(s["symbol"], amount, s["price_usd"], fx, "paper_auto_entry")
+                        buy_paper(s["symbol"], amount, s["price_usd"], fx, "paper_auto_entry",
+                                  stop_pct=stop_pct, atr_pct=s.get("atr_pct"))
 
             state["last_success"] = utc_now()
             state["last_error"] = None
@@ -1102,20 +1034,20 @@ def api_status():
             "last_buy_candidate_count": state.get("last_buy_candidate_count", 0),
             "unavailable_market_symbols": state.get("unavailable_market_symbols", []),
             "settings": {
+                "strategy": "1h trend pullback, daily BTC+coin regime, ATR stop, R-based trail",
                 "interval_seconds": INTERVAL_SECONDS, "max_trade_sek": MAX_TRADE_SEK,
                 "max_position_sek": MAX_POSITION_SEK, "max_daily_loss_sek": MAX_DAILY_LOSS_SEK,
                 "max_total_loss_sek": MAX_TOTAL_LOSS_SEK, "fee_rate_each_side": FEE_RATE,
-                "stop_loss_pct": STOP_LOSS_PCT, "trailing_stop_pct": TRAILING_STOP_PCT,
-                "max_open_positions": MAX_OPEN_POSITIONS, "cooldown_seconds": COOLDOWN_SECONDS,
-                "min_confidence": MIN_CONFIDENCE, "estimated_spread_slippage_pct": ESTIMATED_SPREAD_SLIPPAGE_PCT,
-                "max_scan_markets": MAX_SCAN_MARKETS,
-                "min_24h_quote_volume_usd": MIN_24H_QUOTE_VOLUME_USD,
-                "market_discovery_cache_seconds": MARKET_DISCOVERY_CACHE_SECONDS,
-                "min_hold_seconds": MIN_HOLD_SECONDS,
-                "trend_exit_confirmations": TREND_EXIT_CONFIRMATIONS,
-                "max_weak_hold_seconds": MAX_WEAK_HOLD_SECONDS,
-                "min_net_exit_pct": round(MIN_NET_EXIT_PCT, 3),
-                "trailing_activation_pct": TRAIL_ACTIVATION_PCT,
+                "estimated_spread_slippage_pct": ESTIMATED_SPREAD_SLIPPAGE_PCT,
+                "round_trip_cost_pct": round(ROUND_TRIP_COST_PCT, 3),
+                "risk_per_trade_pct": RISK_PER_TRADE_PCT, "max_open_positions": MAX_OPEN_POSITIONS,
+                "cooldown_seconds": COOLDOWN_SECONDS, "pullback_rsi": PULLBACK_RSI,
+                "max_entry_rsi": MAX_ENTRY_RSI, "stop_atr_mult": STOP_ATR_MULT,
+                "min_stop_pct": MIN_STOP_PCT, "max_stop_pct": MAX_STOP_PCT,
+                "breakeven_at_r": BREAKEVEN_AT_R, "trail_start_r": TRAIL_START_R,
+                "trail_atr_mult": TRAIL_ATR_MULT, "max_hold_hours": MAX_HOLD_HOURS,
+                "max_scan_markets": MAX_SCAN_MARKETS, "min_24h_quote_volume_usd": MIN_24H_QUOTE_VOLUME_USD,
+                "persistent_storage": "postgres" if DATABASE_URL else "ephemeral_file",
             }, **snap,
         }
 
