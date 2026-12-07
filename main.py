@@ -42,7 +42,7 @@ except Exception as exc:
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "47.0.0-swing-pullback-paper"
+APP_VERSION = "47.1.0-swing-pullback-paper-backtest"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -456,7 +456,11 @@ _daily_cache: dict[str, Any] = {}
 
 
 def get_candles(symbol: str, granularity: int = CANDLE_SECONDS) -> list[list[float]]:
-    """Closed Coinbase candles, oldest first: [time, low, high, open, close, volume]. The candle that is still forming is dropped, so signals never change mid-candle and every decision uses finished data only. """
+    """Closed Coinbase candles, oldest first: [time, low, high, open, close, volume].
+
+    The candle that is still forming is dropped, so signals never change
+    mid-candle and every decision uses finished data only.
+    """
     product = urllib.parse.quote(symbol + PRODUCT_SUFFIX, safe="-")
     raw = public_get(
         f"https://api.exchange.coinbase.com/products/{product}/candles?granularity={granularity}"
@@ -528,32 +532,99 @@ def atr_abs(highs: list[float], lows: list[float], closes: list[float], period: 
     return value
 
 
+def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+    """All strategy knobs in one place. Live trading and the backtest both use
+    these, so a backtest result describes exactly the rules the bot runs."""
+    p = {
+        "pullback_rsi": PULLBACK_RSI, "max_entry_rsi": MAX_ENTRY_RSI,
+        "max_extension_atr": MAX_EXTENSION_ATR, "stop_atr_mult": STOP_ATR_MULT,
+        "min_stop_pct": MIN_STOP_PCT, "max_stop_pct": MAX_STOP_PCT,
+        "max_cost_share_of_stop": MAX_COST_SHARE_OF_STOP,
+        "breakeven_at_r": BREAKEVEN_AT_R, "trail_start_r": TRAIL_START_R,
+        "trail_atr_mult": TRAIL_ATR_MULT, "max_hold_hours": MAX_HOLD_HOURS,
+        "fee_rate": FEE_RATE, "slippage_pct": ESTIMATED_SPREAD_SLIPPAGE_PCT,
+        "use_btc_filter": True, "use_coin_daily_filter": True,
+        "risk_per_trade_pct": RISK_PER_TRADE_PCT, "max_trade": MAX_TRADE_SEK,
+        "max_open_positions": MAX_OPEN_POSITIONS, "cooldown_seconds": COOLDOWN_SECONDS,
+    }
+    for key, value in (overrides or {}).items():
+        if key in p:
+            p[key] = type(p[key])(value) if not isinstance(p[key], bool) else bool(value)
+    p["round_trip_cost_pct"] = p["fee_rate"] * 200 + p["slippage_pct"]
+    return p
+
+
+def daily_trend_from_closes(closes: list[float]) -> dict[str, Any]:
+    if len(closes) < 60:
+        return {"ok": False, "reason": f"för lite dagsdata ({len(closes)} dagar)", "samples": len(closes)}
+    e50 = ema(closes, 50)
+    rising = e50[-1] > e50[-6]
+    above = closes[-1] > e50[-1]
+    return {
+        "ok": bool(rising and above), "close": closes[-1], "ema50": round(e50[-1], 10),
+        "ema50_rising": rising, "close_above_ema50": above,
+        "reason": "dagstrend upp" if rising and above else "dagstrenden är inte uppåtriktad",
+        "samples": len(closes),
+    }
+
+
 def daily_trend(symbol: str) -> dict[str, Any]:
     """Daily regime: close above a rising 50-day EMA. Cached for one hour."""
     cached = _daily_cache.get(symbol)
     if cached and time.time() - cached["at"] < 3600:
         return cached["data"]
-    rows = get_candles(symbol, DAILY_CANDLE_SECONDS)
-    closes = [r[4] for r in rows]
-    if len(closes) < 60:
-        data = {"ok": False, "reason": f"för lite dagsdata ({len(closes)} dagar)", "samples": len(closes)}
-    else:
-        e50 = ema(closes, 50)
-        rising = e50[-1] > e50[-6]
-        above = closes[-1] > e50[-1]
-        data = {
-            "ok": bool(rising and above),
-            "close": closes[-1], "ema50": round(e50[-1], 10),
-            "ema50_rising": rising, "close_above_ema50": above,
-            "reason": "dagstrend upp" if rising and above else "dagstrenden är inte uppåtriktad",
-            "samples": len(closes),
-        }
+    data = daily_trend_from_closes([r[4] for r in get_candles(symbol, DAILY_CANDLE_SECONDS)])
     _daily_cache[symbol] = {"at": time.time(), "data": data}
     return data
 
 
+def decide(f: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
+    """Pure entry/exit decision from precomputed features (shared by live + backtest).
+
+    f: price, prev_high, e20, e50, e50_prev5, rsi, recent_rsi_min, atr,
+       coin_daily_ok, btc_daily_ok
+    """
+    price, atr, rv = f["price"], f["atr"], f["rsi"]
+    atr_pct = atr / price * 100 if price else 0.0
+    stop_pct = max(p["min_stop_pct"], min(p["max_stop_pct"], p["stop_atr_mult"] * atr_pct))
+    conditions = {
+        "btc_daily_uptrend": bool(f["btc_daily_ok"]) or not p["use_btc_filter"],
+        "coin_daily_uptrend": bool(f["coin_daily_ok"]) or not p["use_coin_daily_filter"],
+        "hourly_uptrend": bool(f["e20"] > f["e50"] and price > f["e50"] and f["e50"] > f["e50_prev5"]),
+        "recent_pullback": f["recent_rsi_min"] <= p["pullback_rsi"],
+        "turning_up": bool(price > f["prev_high"] and rv is not None and rv > f["recent_rsi_min"] + 5),
+        "not_extended": (price - f["e20"]) <= p["max_extension_atr"] * atr,
+        "rsi_not_hot": rv is not None and rv <= p["max_entry_rsi"],
+        "costs_small_vs_risk": p["round_trip_cost_pct"] <= p["max_cost_share_of_stop"] * stop_pct,
+    }
+    return {
+        "conditions": conditions, "buy_ready": all(conditions.values()),
+        "trend_broken": bool(price < f["e50"] and f["e20"] < f["e50"]),
+        "stop_pct": stop_pct, "atr_pct": atr_pct,
+    }
+
+
+def next_stop_price(entry: float, stop_pct: float, current_stop: float, high: float,
+                    atr_pct: float, p: dict[str, Any]) -> float:
+    """Stop only ever moves up: break-even (+costs) at +1R, ATR trail from +1.5R."""
+    r_unit = entry * stop_pct / 100.0
+    peak_r = (high - entry) / r_unit if r_unit > 0 else 0.0
+    stop = current_stop
+    if peak_r >= p["breakeven_at_r"]:
+        stop = max(stop, entry * (1 + p["round_trip_cost_pct"] / 100.0))
+    if peak_r >= p["trail_start_r"]:
+        stop = max(stop, high * (1 - p["trail_atr_mult"] * atr_pct / 100.0))
+    return stop
+
+
 def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Trend-following pullback entry on closed 1h candles. Buy only when (1) BTC and the coin are in a daily uptrend, (2) the 1h trend is up, (3) price has recently pulled back (RSI dipped) and (4) is turning up again, without being stretched far above the 20 EMA. Every entry gets an ATR-based stop so losses are bounded and winners can run with a trail. """
+    """Trend-following pullback entry on closed 1h candles.
+
+    Buy only when (1) BTC and the coin are in a daily uptrend, (2) the 1h trend
+    is up, (3) price has recently pulled back (RSI dipped) and (4) is turning
+    up again, without being stretched far above the 20 EMA. Every entry gets an
+    ATR-based stop so losses are bounded and winners can run with a trail.
+    """
     candles = get_candles(symbol)
     if len(candles) < 100:
         raise RuntimeError(f"not_enough_candles:{len(candles)}")
@@ -565,31 +636,23 @@ def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dic
 
     e20, e50 = ema(closes, 20), ema(closes, 50)
     rsis = rsi_series(closes)
-    rv = rsis[-1]
     recent_rsi = [x for x in rsis[-9:-1] if x is not None]
     recent_rsi_min = min(recent_rsi) if recent_rsi else 50.0
     atr = atr_abs(highs, lows, closes)
-    atr_pct = atr / price * 100 if price else 0.0
     recent_vol = sum(volumes[-6:]) / 6
     prior_vol = sum(volumes[-30:-6]) / max(1, len(volumes[-30:-6]))
     vol_ratio = recent_vol / prior_vol if prior_vol > 0 else 1.0
 
-    stop_pct = max(MIN_STOP_PCT, min(MAX_STOP_PCT, STOP_ATR_MULT * atr_pct))
     coin_daily = daily_trend(symbol)
     btc_ok = bool((btc_regime or {}).get("ok")) if symbol != "BTC" else bool(coin_daily.get("ok"))
-
-    conditions = {
-        "btc_daily_uptrend": btc_ok,
-        "coin_daily_uptrend": bool(coin_daily.get("ok")),
-        "hourly_uptrend": bool(e20[-1] > e50[-1] and price > e50[-1] and e50[-1] > e50[-6]),
-        "recent_pullback": recent_rsi_min <= PULLBACK_RSI,
-        "turning_up": bool(price > highs[-2] and rv is not None and rv > recent_rsi_min + 5),
-        "not_extended": (price - e20[-1]) <= MAX_EXTENSION_ATR * atr,
-        "rsi_not_hot": rv is not None and rv <= MAX_ENTRY_RSI,
-        "costs_small_vs_risk": ROUND_TRIP_COST_PCT <= MAX_COST_SHARE_OF_STOP * stop_pct,
+    features = {
+        "price": price, "prev_high": highs[-2], "e20": e20[-1], "e50": e50[-1], "e50_prev5": e50[-6],
+        "rsi": rsis[-1], "recent_rsi_min": recent_rsi_min, "atr": atr,
+        "coin_daily_ok": bool(coin_daily.get("ok")), "btc_daily_ok": btc_ok,
     }
-    buy_ready = all(conditions.values())
-    trend_broken = bool(price < e50[-1] and e20[-1] < e50[-1])
+    p = strategy_params()
+    d = decide(features, p)
+    conditions, rv = d["conditions"], rsis[-1]
 
     labels = {
         "btc_daily_uptrend": "BTC är inte i dagsupptrend",
@@ -602,9 +665,9 @@ def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dic
         "costs_small_vs_risk": "avgifterna är för stora i förhållande till rörelsen",
     }
     reasons = [k.replace("_", " ") for k, ok in conditions.items() if ok]
-    if trend_broken:
+    if d["trend_broken"]:
         action, block = "SÄLJ", None
-    elif buy_ready:
+    elif d["buy_ready"]:
         action, block = "KÖP", None
     else:
         missing = [labels[k] for k, ok in conditions.items() if not ok]
@@ -619,15 +682,16 @@ def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dic
         "ema_20": round(e20[-1], 10), "ema_50": round(e50[-1], 10),
         "momentum_1h_pct": round(pct_change(price, closes[-2]), 3),
         "momentum_15m_pct": round(pct_change(price, closes[-5]), 3),  # legacy key: 4h change
-        "atr_pct": round(atr_pct, 3), "volume_ratio": round(vol_ratio, 2),
-        "stop_pct": round(stop_pct, 3), "round_trip_cost_pct": round(ROUND_TRIP_COST_PCT, 3),
-        "trend_broken": trend_broken,
+        "atr_pct": round(d["atr_pct"], 3), "volume_ratio": round(vol_ratio, 2),
+        "stop_pct": round(d["stop_pct"], 3), "round_trip_cost_pct": round(p["round_trip_cost_pct"], 3),
+        "trend_broken": d["trend_broken"],
         "conditions": conditions, "daily_trend": coin_daily,
         "reasons": reasons, "reason": "; ".join(reasons) if reasons else "inga villkor uppfyllda",
         "block_reason": block,
         "data_source": "Coinbase public candles (closed 1h + 1d)",
         "timeframe": "1h-ljus, dagstrend som filter", "updated_at": utc_now(),
     }
+
 
 def equity_snapshot() -> dict[str, Any]:
     fx, fx_live = get_fx_usd_sek()
@@ -663,7 +727,8 @@ def check_day() -> None:
         state["risk_halt"] = total_loss >= MAX_TOTAL_LOSS_SEK
 
 
-def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: str, stop_pct: float | None = None, atr_pct: float | None = None) -> tuple[bool, str]:
+def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: str,
+              stop_pct: float | None = None, atr_pct: float | None = None) -> tuple[bool, str]:
     if REAL_ORDERS_ENABLED or MODE != "PAPER ONLY":
         return False, "Säkerhetsstopp: endast PAPER ONLY tillåts"
     if symbol in state.get("positions", {}):
@@ -784,7 +849,8 @@ def _live_price_usd(symbol: str, fallback: float | None) -> float | None:
 
 
 def manage_open_positions(signals: list[dict[str, Any]], fx: float) -> None:
-    """R-based exits: fixed ATR stop, break-even at +1R, ATR trail from +1.5R, trend-break exit and a time stop for trades that go nowhere."""
+    """R-based exits: fixed ATR stop, break-even at +1R, ATR trail from +1.5R,
+    trend-break exit and a time stop for trades that go nowhere."""
     by_symbol = {s["symbol"]: s for s in signals}
     for symbol, pos in list(state.get("positions", {}).items()):
         s = by_symbol.get(symbol)
@@ -795,16 +861,11 @@ def manage_open_positions(signals: list[dict[str, Any]], fx: float) -> None:
         entry = float(pos.get("entry_price_sek", current))
         stop_pct = float(pos.get("stop_pct", MIN_STOP_PCT))
         r_unit = entry * stop_pct / 100.0
-        stop_price = float(pos.get("stop_price_sek", entry - r_unit))
         high = max(float(pos.get("high_water_price_sek", entry)), current)
         pos["high_water_price_sek"] = high
-        peak_r = (high - entry) / r_unit if r_unit > 0 else 0.0
-
-        if peak_r >= BREAKEVEN_AT_R:
-            stop_price = max(stop_price, entry * (1 + ROUND_TRIP_COST_PCT / 100.0))
-        if peak_r >= TRAIL_START_R:
-            atr_now = float((s or {}).get("atr_pct") or pos.get("atr_pct") or stop_pct / STOP_ATR_MULT)
-            stop_price = max(stop_price, high * (1 - TRAIL_ATR_MULT * atr_now / 100.0))
+        atr_now = float((s or {}).get("atr_pct") or pos.get("atr_pct") or stop_pct / STOP_ATR_MULT)
+        stop_price = next_stop_price(entry, stop_pct, float(pos.get("stop_price_sek", entry - r_unit)),
+                                     high, atr_now, strategy_params())
         pos["stop_price_sek"] = stop_price
 
         try:
@@ -980,6 +1041,420 @@ def api_performance():
     with lock:
         return performance_payload()
 
+
+
+# ---------------------------------------------------------------------------
+# Backtest: replays the exact live rules (decide + next_stop_price) on
+# historical Coinbase candles. Read-only; never touches the paper portfolio.
+# ---------------------------------------------------------------------------
+BACKTEST_SYMBOLS = list(BASE_SYMBOLS)
+BACKTEST_VARIANTS: list[tuple[str, dict[str, Any]]] = [
+    ("Nuvarande inställningar", {}),
+    ("Utan BTC-filter", {"use_btc_filter": False}),
+    ("Utan dagsfilter alls", {"use_btc_filter": False, "use_coin_daily_filter": False}),
+    ("Låga avgifter (0,1 %/sida)", {"fee_rate": 0.001, "slippage_pct": 0.1}),
+]
+_backtest: dict[str, Any] = {"status": "idle", "progress": "", "started_at": None,
+                             "finished_at": None, "error": None, "result": None}
+_backtest_lock = threading.Lock()
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_history(symbol: str, granularity: int, start_ts: int, end_ts: int) -> list[list[float]]:
+    """Closed candles between start and end, oldest first (300 per request)."""
+    rows: dict[int, list[float]] = {}
+    step = granularity * 300
+    t = start_ts
+    product = urllib.parse.quote(symbol + PRODUCT_SUFFIX, safe="-")
+    while t < end_ts:
+        e = min(end_ts, t + step)
+        url = (f"https://api.exchange.coinbase.com/products/{product}/candles"
+               f"?granularity={granularity}&start={_iso(t)}&end={_iso(e)}")
+        raw: Any = None
+        for attempt in range(4):
+            try:
+                raw = public_get(url)
+                break
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(1.5 * (attempt + 1))
+        for r in raw if isinstance(raw, list) else []:
+            try:
+                row = [float(x) for x in r[:6]]
+            except (TypeError, ValueError):
+                continue
+            rows[int(row[0])] = row
+        t = e
+        time.sleep(0.2)
+    now = time.time()
+    return [rows[k] for k in sorted(rows) if k + granularity <= now]
+
+
+def _atr_series(highs: list[float], lows: list[float], closes: list[float], period: int = 14) -> list[float]:
+    out = [0.0] * len(closes)
+    trs = [highs[0] - lows[0]] + [
+        max(highs[i] - lows[i], abs(highs[i] - closes[i - 1]), abs(lows[i] - closes[i - 1]))
+        for i in range(1, len(closes))
+    ]
+    value = 0.0
+    for i, tr in enumerate(trs):
+        value = sum(trs[: i + 1]) / (i + 1) if i < period else (value * (period - 1) + tr) / period
+        out[i] = value
+    return out
+
+
+def _prepare_symbol(hourly: list[list[float]], daily: list[list[float]]) -> dict[str, Any]:
+    closes = [r[4] for r in hourly]
+    highs = [r[2] for r in hourly]
+    lows = [r[1] for r in hourly]
+    dcl = [r[4] for r in daily]
+    de50 = ema(dcl, 50)
+    day_ok = [(int(daily[j][0]) + DAILY_CANDLE_SECONDS,
+               j >= 59 and dcl[j] > de50[j] and de50[j] > de50[j - 5]) for j in range(len(daily))]
+    return {
+        "rows": hourly, "closes": closes, "highs": highs, "lows": lows,
+        "e20": ema(closes, 20), "e50": ema(closes, 50), "rsi": rsi_series(closes),
+        "atr": _atr_series(highs, lows, closes),
+        "tindex": {int(r[0]): i for i, r in enumerate(hourly)},
+        "day_ok": day_ok, "day_avail": [a for a, _ in day_ok],
+    }
+
+
+def _daily_ok_at(d: dict[str, Any], t: int) -> bool:
+    import bisect
+    j = bisect.bisect_right(d["day_avail"], t) - 1
+    return bool(d["day_ok"][j][1]) if j >= 0 else False
+
+
+def _features(d: dict[str, Any], i: int, coin_ok: bool, btc_ok: bool) -> dict[str, Any] | None:
+    if i < 60:
+        return None
+    recent = [x for x in d["rsi"][i - 8:i] if x is not None]
+    return {
+        "price": d["closes"][i], "prev_high": d["highs"][i - 1],
+        "e20": d["e20"][i], "e50": d["e50"][i], "e50_prev5": d["e50"][i - 5],
+        "rsi": d["rsi"][i], "recent_rsi_min": min(recent) if recent else 50.0,
+        "atr": d["atr"][i], "coin_daily_ok": coin_ok, "btc_daily_ok": btc_ok,
+    }
+
+
+def simulate(prepared: dict[str, dict[str, Any]], start_ts: int, end_ts: int,
+             p: dict[str, Any], start_equity: float = START_BALANCE_SEK) -> dict[str, Any]:
+    cash = start_equity
+    positions: dict[str, dict[str, Any]] = {}
+    trades: list[dict[str, Any]] = []
+    last_trade: dict[str, int] = {}
+    fees = 0.0
+    curve: list[tuple[int, float]] = []
+    exposure_hours = 0
+    day_key, day_start_eq, halt = None, start_equity, False
+    slip = p["slippage_pct"] / 200.0
+    last_close: dict[str, float] = {}
+
+    def sell(sym: str, px_raw: float, t: int, reason: str) -> None:
+        nonlocal cash, fees
+        pos = positions.pop(sym)
+        px = px_raw * (1 - slip)
+        gross = pos["qty"] * px
+        fee = gross * p["fee_rate"]
+        fees += fee
+        cash += gross - fee
+        pnl = gross - fee - pos["cost"]
+        last_trade[sym] = t
+        trades.append({"symbol": sym, "opened": _iso(pos["opened"]), "closed": _iso(t),
+                       "entry": round(pos["entry"], 8), "exit": round(px, 8),
+                       "pnl": round(pnl, 2), "return_pct": round(pnl / pos["cost"] * 100, 2),
+                       "hours": int((t - pos["opened"]) / 3600), "reason": reason})
+
+    for t in range(start_ts, end_ts + 1, 3600):
+        bar_start = t - 3600
+        cur = {s: d["tindex"].get(bar_start) for s, d in prepared.items()}
+        btc_ok = _daily_ok_at(prepared["BTC"], t) if "BTC" in prepared else False
+
+        # 1) exits (stop checked against the bar's low first = conservative)
+        for sym, pos in list(positions.items()):
+            d, i = prepared[sym], cur.get(sym)
+            if i is None:
+                continue
+            o, h, l, c = d["rows"][i][3], d["rows"][i][2], d["rows"][i][1], d["rows"][i][4]
+            if l <= pos["stop"]:
+                sell(sym, min(o, pos["stop"]), t, "stop_loss" if pos["stop"] < pos["entry"] else "trailing_stop")
+                continue
+            pos["high"] = max(pos["high"], h)
+            pos["stop"] = next_stop_price(pos["entry"], pos["stop_pct"], pos["stop"], pos["high"],
+                                          d["atr"][i] / c * 100, p)
+            held = (t - pos["opened"]) / 3600
+            r_unit = pos["entry"] * pos["stop_pct"] / 100
+            trend_broken = c < d["e50"][i] and d["e20"][i] < d["e50"][i]
+            if c <= pos["stop"]:
+                sell(sym, c, t, "stop_loss" if pos["stop"] < pos["entry"] else "trailing_stop")
+            elif trend_broken and held >= 1:
+                sell(sym, c, t, "trend_exit")
+            elif held >= p["max_hold_hours"] and (c - pos["entry"]) / r_unit < 0.5:
+                sell(sym, c, t, "time_exit")
+
+        for s, i in cur.items():
+            if i is not None:
+                last_close[s] = prepared[s]["closes"][i]
+        equity = cash + sum(pos["qty"] * last_close.get(s, pos["entry"]) for s, pos in positions.items())
+
+        # 2) risk halts, same limits as the live bot
+        dk = t // 86400
+        if dk != day_key:
+            day_key, day_start_eq = dk, equity
+            halt = (start_equity - equity) >= MAX_TOTAL_LOSS_SEK
+        if (start_equity - equity) >= MAX_TOTAL_LOSS_SEK or (day_start_eq - equity) >= MAX_DAILY_LOSS_SEK:
+            halt = True
+
+        # 3) entries at the close of the signal bar
+        if not halt and len(positions) < p["max_open_positions"]:
+            cands = []
+            for s, i in cur.items():
+                if i is None or s in positions or t - last_trade.get(s, 0) < p["cooldown_seconds"]:
+                    continue
+                d = prepared[s]
+                coin_ok = _daily_ok_at(d, t)
+                f = _features(d, i, coin_ok, btc_ok if s != "BTC" else coin_ok)
+                if f is None:
+                    continue
+                dec = decide(f, p)
+                if dec["buy_ready"]:
+                    cands.append((f["rsi"] or 50, s, f, dec))
+            for _, s, f, dec in sorted(cands):
+                if len(positions) >= p["max_open_positions"]:
+                    break
+                risk = equity * p["risk_per_trade_pct"] / 100
+                amount = min(p["max_trade"], risk / ((dec["stop_pct"] + p["round_trip_cost_pct"]) / 100),
+                             cash / (1 + p["fee_rate"]))
+                if amount < 10:
+                    continue
+                px = f["price"] * (1 + slip)
+                fee = amount * p["fee_rate"]
+                fees += fee
+                cash -= amount + fee
+                positions[s] = {"qty": amount / px, "cost": amount + fee, "entry": px, "high": px,
+                                "stop_pct": dec["stop_pct"], "stop": px * (1 - dec["stop_pct"] / 100),
+                                "opened": t}
+                last_trade[s] = t
+
+        if positions:
+            exposure_hours += 1
+        equity = cash + sum(pos["qty"] * last_close.get(s, pos["entry"]) for s, pos in positions.items())
+        curve.append((t, equity))
+
+    for sym in list(positions):  # close what is left at the last price for a fair total
+        sell(sym, last_close.get(sym, positions[sym]["entry"]), end_ts, "end_of_test")
+
+    final = cash
+    pnls = [x["pnl"] for x in trades]
+    wins = [x for x in pnls if x > 0]
+    losses = [x for x in pnls if x <= 0]
+    peak, max_dd = start_equity, 0.0
+    for _, eq in curve:
+        peak = max(peak, eq)
+        max_dd = max(max_dd, (peak - eq) / peak * 100 if peak else 0.0)
+    months: dict[str, float] = {}
+    prev_eq = start_equity
+    for ts, eq in curve:
+        months[datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m")] = eq
+    monthly = []
+    for m, eq in months.items():
+        monthly.append({"month": m, "result": round(eq - prev_eq, 2), "equity": round(eq, 2)})
+        prev_eq = eq
+    reasons: dict[str, int] = {}
+    per_symbol: dict[str, dict[str, float]] = {}
+    for x in trades:
+        reasons[x["reason"]] = reasons.get(x["reason"], 0) + 1
+        ps = per_symbol.setdefault(x["symbol"], {"trades": 0, "pnl": 0.0})
+        ps["trades"] += 1
+        ps["pnl"] = round(ps["pnl"] + x["pnl"], 2)
+    return {
+        "closed_trades": len(trades),
+        "win_rate_pct": round(len(wins) / len(trades) * 100, 1) if trades else None,
+        "avg_win": round(sum(wins) / len(wins), 2) if wins else None,
+        "avg_loss": round(sum(losses) / len(losses), 2) if losses else None,
+        "profit_factor": round(sum(wins) / abs(sum(losses)), 2) if losses and sum(losses) else None,
+        "result": round(final - start_equity, 2),
+        "return_pct": round((final / start_equity - 1) * 100, 2),
+        "end_equity": round(final, 2), "max_drawdown_pct": round(max_dd, 2),
+        "fees": round(fees, 2), "time_in_market_pct": round(exposure_hours / max(1, len(curve)) * 100, 1),
+        "exit_reasons": reasons, "per_symbol": per_symbol, "monthly": monthly,
+        "trades": trades[-40:],
+    }
+
+
+def run_backtest(days: int, custom: dict[str, Any] | None = None) -> dict[str, Any]:
+    end_ts = int(time.time()) // 3600 * 3600
+    start_ts = end_ts - days * 86400
+    prepared: dict[str, dict[str, Any]] = {}
+    missing = []
+    for n, sym in enumerate(BACKTEST_SYMBOLS, 1):
+        _backtest["progress"] = f"Hämtar kurshistorik {n}/{len(BACKTEST_SYMBOLS)}: {sym}"
+        try:
+            hourly = fetch_history(sym, CANDLE_SECONDS, start_ts - 400 * 3600, end_ts)
+            daily = fetch_history(sym, DAILY_CANDLE_SECONDS, start_ts - 150 * 86400, end_ts)
+            if len(hourly) < 200 or len(daily) < 60:
+                missing.append(sym)
+                continue
+            prepared[sym] = _prepare_symbol(hourly, daily)
+        except Exception as exc:
+            missing.append(f"{sym} ({str(exc)[:60]})")
+
+    variants = list(BACKTEST_VARIANTS)
+    if custom:
+        variants.append(("Egen variant", custom))
+    results = []
+    for n, (name, overrides) in enumerate(variants, 1):
+        _backtest["progress"] = f"Simulerar variant {n}/{len(variants)}: {name}"
+        p = strategy_params(overrides)
+        results.append({"name": name, "overrides": overrides, **simulate(prepared, start_ts, end_ts, p)})
+
+    def hold(sym: str) -> float | None:
+        d = prepared.get(sym)
+        if not d:
+            return None
+        i0 = next((i for i, r in enumerate(d["rows"]) if r[0] >= start_ts - 3600), None)
+        return None if i0 is None else round((d["closes"][-1] / d["closes"][i0] - 1) * 100, 2)
+
+    holds = {s: hold(s) for s in prepared}
+    valid = [v for v in holds.values() if v is not None]
+    return {
+        "days": days, "from": _iso(start_ts), "to": _iso(end_ts),
+        "symbols": list(prepared), "missing_symbols": missing,
+        "start_equity": START_BALANCE_SEK,
+        "limits": {"max_open_positions": MAX_OPEN_POSITIONS, "max_trade_sek": MAX_TRADE_SEK,
+                   "cooldown_seconds": COOLDOWN_SECONDS, "fee_rate_each_side": FEE_RATE},
+        "buy_and_hold_pct": {"BTC": holds.get("BTC"),
+                             "basket_equal_weight": round(sum(valid) / len(valid), 2) if valid else None,
+                             "per_symbol": holds},
+        "variants": results,
+        "note": ("Simulering på historiska 1h-ljus med samma regler som boten, inkl. avgifter och "
+                 "spread. Stopp kontrolleras mot ljusets lägsta pris. Historiska resultat är ingen garanti."),
+    }
+
+
+def _backtest_worker(days: int, custom: dict[str, Any] | None) -> None:
+    try:
+        result = run_backtest(days, custom)
+        _backtest.update({"status": "done", "result": result, "error": None, "finished_at": utc_now(),
+                          "progress": "Klart"})
+    except Exception as exc:
+        log.exception("Backtest failed")
+        _backtest.update({"status": "error", "error": str(exc)[:300], "finished_at": utc_now()})
+
+
+def start_backtest(days: int, custom: dict[str, Any] | None = None) -> bool:
+    with _backtest_lock:
+        if _backtest["status"] == "running":
+            return False
+        _backtest.update({"status": "running", "progress": "Startar...", "started_at": utc_now(),
+                          "finished_at": None, "error": None, "days": days})
+        threading.Thread(target=_backtest_worker, args=(days, custom), daemon=True,
+                         name="backtest").start()
+        return True
+
+
+_CUSTOM_KEYS = ("pullback_rsi", "max_entry_rsi", "max_extension_atr", "stop_atr_mult", "min_stop_pct",
+                "max_stop_pct", "breakeven_at_r", "trail_start_r", "trail_atr_mult", "max_hold_hours",
+                "fee_rate", "slippage_pct")
+
+
+@app.get("/backtest/start")
+def backtest_start(request: Request, days: int = 180):
+    days = max(30, min(365, int(days)))
+    custom = {}
+    for key in _CUSTOM_KEYS:
+        if key in request.query_params:
+            try:
+                custom[key] = float(request.query_params[key])
+            except ValueError:
+                pass
+    start_backtest(days, custom or None)
+    return Response(status_code=303, headers={"Location": "/backtest"})
+
+
+@app.get("/api/backtest")
+def api_backtest():
+    return {k: v for k, v in _backtest.items()}
+
+
+def _fmt(value: Any, suffix: str = "") -> str:
+    if value is None:
+        return "–"
+    if isinstance(value, float):
+        return f"{value:,.2f}".replace(",", " ").replace(".", ",") + suffix
+    return f"{value}{suffix}"
+
+
+@app.get("/backtest")
+def backtest_page():
+    import html as _html
+    b = _backtest
+    css = ("body{font-family:system-ui,sans-serif;background:#0b0d10;color:#e8e8e8;margin:0;padding:16px;"
+           "font-size:15px}h1{font-size:20px}h2{font-size:17px;margin-top:24px}a.btn{display:inline-block;"
+           "background:#2563eb;color:#fff;padding:10px 14px;border-radius:8px;text-decoration:none;margin:4px 6px 4px 0}"
+           "table{border-collapse:collapse;width:100%;margin:8px 0}td,th{border-bottom:1px solid #2a2f36;"
+           "padding:6px 4px;text-align:left;vertical-align:top}.pos{color:#4ade80}.neg{color:#f87171}"
+           ".box{background:#151a20;border-radius:10px;padding:12px;margin:10px 0}.muted{color:#9aa4ae;font-size:13px}"
+           ".wrap{overflow-x:auto}")
+    refresh = '<meta http-equiv="refresh" content="8">' if b["status"] == "running" else ""
+    out = [f"<!doctype html><html lang='sv'><head><meta charset='utf-8'>"
+           f"<meta name='viewport' content='width=device-width,initial-scale=1'>{refresh}"
+           f"<title>Backtest</title><style>{css}</style></head><body><h1>Backtest av strategin</h1>",
+           "<div><a class='btn' href='/backtest/start?days=90'>Testa 90 dagar</a>"
+           "<a class='btn' href='/backtest/start?days=180'>Testa 180 dagar</a>"
+           "<a class='btn' href='/backtest/start?days=365'>Testa 365 dagar</a></div>"]
+    if b["status"] == "running":
+        out.append(f"<div class='box'>⏳ Pågår: {_html.escape(str(b['progress']))}<br>"
+                   "<span class='muted'>Sidan uppdateras automatiskt. Det tar några minuter.</span></div>")
+    elif b["status"] == "error":
+        out.append(f"<div class='box neg'>Fel: {_html.escape(str(b['error']))}</div>")
+    elif b["status"] == "idle":
+        out.append("<div class='box'>Inget test kört än. Tryck på en knapp ovan.</div>")
+    r = b.get("result")
+    if r:
+        cls = lambda v: "pos" if (v or 0) > 0 else ("neg" if (v or 0) < 0 else "")
+        bh = r["buy_and_hold_pct"]
+        out.append(f"<div class='box'><b>Period:</b> {r['from'][:10]} – {r['to'][:10]} ({r['days']} dagar)<br>"
+                   f"<b>Mynt:</b> {', '.join(r['symbols'])}<br><b>Startkapital:</b> {_fmt(r['start_equity'], ' kr')}<br>"
+                   f"<b>Köp och behåll BTC:</b> <span class='{cls(bh['BTC'])}'>{_fmt(bh['BTC'], ' %')}</span> · "
+                   f"<b>alla mynt lika:</b> <span class='{cls(bh['basket_equal_weight'])}'>{_fmt(bh['basket_equal_weight'], ' %')}</span>"
+                   + (f"<br><span class='muted'>Saknas: {_html.escape(', '.join(r['missing_symbols']))}</span>" if r["missing_symbols"] else "")
+                   + "</div>")
+        out.append("<h2>Jämförelse</h2><div class='wrap'><table><tr><th>Variant</th><th>Resultat</th><th>Affärer</th>"
+                   "<th>Vinst&shy;andel</th><th>Snitt vinst / förlust</th><th>Profit factor</th><th>Max nedgång</th>"
+                   "<th>Avgifter</th><th>Tid i marknad</th></tr>")
+        for v in r["variants"]:
+            out.append(f"<tr><td>{_html.escape(v['name'])}</td><td class='{cls(v['result'])}'>{_fmt(v['result'], ' kr')}<br>"
+                       f"<span class='muted'>{_fmt(v['return_pct'], ' %')}</span></td><td>{v['closed_trades']}</td>"
+                       f"<td>{_fmt(v['win_rate_pct'], ' %')}</td><td>{_fmt(v['avg_win'])} / {_fmt(v['avg_loss'])}</td>"
+                       f"<td>{_fmt(v['profit_factor'])}</td><td>{_fmt(v['max_drawdown_pct'], ' %')}</td>"
+                       f"<td>{_fmt(v['fees'], ' kr')}</td><td>{_fmt(v['time_in_market_pct'], ' %')}</td></tr>")
+        out.append("</table></div>")
+        base = r["variants"][0]
+        out.append("<h2>Per månad (nuvarande inställningar)</h2><table><tr><th>Månad</th><th>Resultat</th><th>Kapital</th></tr>")
+        for m in base["monthly"]:
+            out.append(f"<tr><td>{m['month']}</td><td class='{cls(m['result'])}'>{_fmt(m['result'], ' kr')}</td>"
+                       f"<td>{_fmt(m['equity'], ' kr')}</td></tr>")
+        out.append("</table><h2>Per mynt</h2><table><tr><th>Mynt</th><th>Affärer</th><th>Resultat</th><th>Köp & behåll</th></tr>")
+        for s in r["symbols"]:
+            ps = base["per_symbol"].get(s, {"trades": 0, "pnl": 0.0})
+            out.append(f"<tr><td>{s}</td><td>{ps['trades']}</td><td class='{cls(ps['pnl'])}'>{_fmt(float(ps['pnl']), ' kr')}</td>"
+                       f"<td class='{cls(bh['per_symbol'].get(s))}'>{_fmt(bh['per_symbol'].get(s), ' %')}</td></tr>")
+        out.append("</table><h2>Senaste affärerna</h2><div class='wrap'><table><tr><th>Mynt</th><th>Köpt</th><th>Såld</th>"
+                   "<th>Timmar</th><th>Resultat</th><th>Orsak</th></tr>")
+        for x in reversed(base["trades"]):
+            out.append(f"<tr><td>{x['symbol']}</td><td>{x['opened'][:16].replace('T', ' ')}</td>"
+                       f"<td>{x['closed'][:16].replace('T', ' ')}</td><td>{x['hours']}</td>"
+                       f"<td class='{cls(x['pnl'])}'>{_fmt(x['pnl'], ' kr')} ({_fmt(x['return_pct'], ' %')})</td>"
+                       f"<td>{x['reason']}</td></tr>")
+        out.append(f"</table></div><p class='muted'>{_html.escape(r['note'])}</p>")
+    out.append("</body></html>")
+    return HTMLResponse("".join(out))
 
 
 @app.on_event("startup")
