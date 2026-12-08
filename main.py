@@ -42,7 +42,7 @@ except Exception as exc:
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "48.0.0-multi-strategy-paper"
+APP_VERSION = "49.0.0-breakout-notify-universe"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -110,6 +110,24 @@ STABLE_OR_FIAT_SYMBOLS = {
     "EUR", "GBP", "CAD", "AUD", "SGD", "USD", "RLUSD", "USD1",
 }
 SYMBOLS = list(BASE_SYMBOLS)
+# Extra liquid Coinbase USD markets with history back to at least 2023.
+WIDE_EXTRA_SYMBOLS = ["LTC", "DOGE", "BCH", "UNI", "ATOM", "AAVE", "XLM", "ETC", "FIL", "ALGO", "NEAR", "SHIB"]
+UNIVERSE = os.getenv("UNIVERSE", "core").strip().lower()
+if UNIVERSE not in ("core", "wide"):
+    UNIVERSE = "core"
+
+
+def universe_symbols(name: str) -> list[str]:
+    return list(BASE_SYMBOLS) + (list(WIDE_EXTRA_SYMBOLS) if name == "wide" else [])
+
+
+# --- Notiser (valfritt) ------------------------------------------------------
+# ntfy: installera appen "ntfy", prenumerera på ett eget hemligt ämnesnamn och
+# sätt NTFY_TOPIC till samma namn. Telegram: TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID.
+NTFY_TOPIC = os.getenv("NTFY_TOPIC", "").strip()
+NTFY_SERVER = os.getenv("NTFY_SERVER", "https://ntfy.sh").strip().rstrip("/")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 _market_cache: dict[str, Any] = {"symbols": [], "details": [], "at": 0.0}
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
@@ -343,6 +361,55 @@ def public_get(url: str) -> Any:
         return json.loads(response.read().decode("utf-8"))
 
 
+def notifications_configured() -> list[str]:
+    channels = []
+    if NTFY_TOPIC:
+        channels.append("ntfy")
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        channels.append("telegram")
+    return channels
+
+
+def _ascii_header(value: str) -> str:
+    table = str.maketrans({"Å": "A", "Ä": "A", "Ö": "O", "å": "a", "ä": "a", "ö": "o"})
+    return value.translate(table).encode("ascii", "ignore").decode("ascii")
+
+
+def _send_notification(title: str, message: str, tags: str) -> list[str]:
+    errors = []
+    if NTFY_TOPIC:
+        try:
+            req = urllib.request.Request(
+                f"{NTFY_SERVER}/{urllib.parse.quote(NTFY_TOPIC, safe='')}",
+                data=message.encode("utf-8"), method="POST",
+                headers={"Title": _ascii_header(title), "Tags": tags, "User-Agent": "AI-Crypto-Trader-Paper"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
+        except Exception as exc:
+            errors.append(f"ntfy: {str(exc)[:120]}")
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        try:
+            body = urllib.parse.urlencode({"chat_id": TELEGRAM_CHAT_ID, "text": f"{title}\n{message}"}).encode()
+            req = urllib.request.Request(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage", data=body, method="POST")
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
+        except Exception as exc:
+            errors.append(f"telegram: {str(exc)[:120]}")
+    for err in errors:
+        log.warning("Notification failed: %s", err)
+    return errors
+
+
+def notify(title: str, message: str, tags: str = "chart_with_upwards_trend") -> None:
+    """Fire-and-forget push notification; never blocks or breaks trading."""
+    if not notifications_configured():
+        return
+    threading.Thread(target=_send_notification, args=(title, message, tags), daemon=True,
+                     name="notify").start()
+
+
 def get_fx_usd_sek() -> tuple[float, bool]:
     now = time.time()
     cached = _fx_cache.get("rate")
@@ -380,76 +447,31 @@ def _market_stats(product_id: str) -> tuple[str, float]:
 
 
 def get_available_symbols(force: bool = False) -> list[str]:
-    """Discover active Coinbase USD spot markets, rank by 24h quote volume, cache."""
+    """The fixed, configured universe (UNIVERSE=core|wide), limited to markets
+    that are online on Coinbase. Live trading scans exactly the coins the
+    backtest was run on, plus any coin we still hold."""
     global SYMBOLS
     now = time.time()
-    cached_symbols = _market_cache.get("symbols") or []
-    if not force and cached_symbols and now - float(_market_cache.get("at", 0)) < MARKET_DISCOVERY_CACHE_SECONDS:
-        held = list(state.get("positions", {}).keys()) if "state" in globals() else []
-        SYMBOLS = list(dict.fromkeys(cached_symbols + held))
-        return SYMBOLS
-
-    try:
-        products = public_get("https://api.exchange.coinbase.com/products")
-        eligible = []
-        for product in products if isinstance(products, list) else []:
-            if not isinstance(product, dict):
-                continue
-            base = str(product.get("base_currency", "")).upper()
-            quote = str(product.get("quote_currency", "")).upper()
-            product_id = str(product.get("id", ""))
-            status = str(product.get("status", "")).lower()
-            if (
-                not base or quote != "USD" or not product_id.endswith("-USD")
-                or status not in ("online", "")
-                or product.get("trading_disabled") is True
-                or product.get("cancel_only") is True
-                or product.get("post_only") is True
-                or base in STABLE_OR_FIAT_SYMBOLS
-            ):
-                continue
-            eligible.append((base, product_id))
-
-        by_symbol = {base: pid for base, pid in eligible}
-        ordered = [(base, by_symbol.pop(base)) for base in BASE_SYMBOLS if base in by_symbol]
-        ordered.extend((base, pid) for base, pid in by_symbol.items())
-        ordered = ordered[:180]
-
-        ranked = []
-        with ThreadPoolExecutor(max_workers=10) as pool:
-            futures = {pool.submit(_market_stats, pid): (base, pid) for base, pid in ordered}
-            for future in as_completed(futures):
-                base, pid = futures[future]
-                try:
-                    _, quote_volume = future.result()
-                except Exception:
-                    quote_volume = 0.0
-                if quote_volume >= MIN_24H_QUOTE_VOLUME_USD:
-                    ranked.append((base, quote_volume))
-
-        ranked.sort(key=lambda item: item[1], reverse=True)
-        discovered = [symbol for symbol, _ in ranked[:MAX_SCAN_MARKETS]]
-        held = list(state.get("positions", {}).keys()) if "state" in globals() else []
-        result = list(dict.fromkeys(discovered + held))
-        if not result:
-            result = list(BASE_SYMBOLS)
-
-        _market_cache.update({
-            "symbols": discovered or list(BASE_SYMBOLS),
-            "details": [
-                {"symbol": symbol, "quote_volume_24h_usd": round(volume, 2)}
-                for symbol, volume in ranked[:MAX_SCAN_MARKETS]
-            ],
-            "at": now,
-        })
-        SYMBOLS = result
-        log.info("Coinbase discovery selected %s markets (cap=%s)", len(SYMBOLS), MAX_SCAN_MARKETS)
-        return SYMBOLS
-    except Exception as exc:
-        log.warning("Coinbase market discovery failed; using fallback list: %s", exc)
-        held = list(state.get("positions", {}).keys()) if "state" in globals() else []
-        SYMBOLS = list(dict.fromkeys(BASE_SYMBOLS + held))
-        return SYMBOLS
+    wanted = universe_symbols(UNIVERSE)
+    held = list(state.get("positions", {}).keys()) if "state" in globals() else []
+    cached = _market_cache.get("symbols")
+    if force or not cached or now - float(_market_cache.get("at", 0)) >= MARKET_DISCOVERY_CACHE_SECONDS:
+        try:
+            products = public_get("https://api.exchange.coinbase.com/products")
+            online = {
+                str(p.get("base_currency", "")).upper()
+                for p in (products if isinstance(products, list) else [])
+                if isinstance(p, dict) and str(p.get("quote_currency", "")).upper() == "USD"
+                and str(p.get("status", "")).lower() in ("online", "")
+                and p.get("trading_disabled") is not True and p.get("cancel_only") is not True
+            }
+            cached = [s for s in wanted if s in online] or list(wanted)
+        except Exception as exc:
+            log.warning("Coinbase product list unavailable; using configured universe: %s", exc)
+            cached = list(wanted)
+        _market_cache.update({"symbols": cached, "details": [{"symbol": s} for s in cached], "at": now})
+    SYMBOLS = list(dict.fromkeys(list(cached) + held))
+    return SYMBOLS
 
 
 _daily_cache: dict[str, Any] = {}
@@ -872,6 +894,9 @@ def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: s
         "realized_pnl_sek": 0.0, "reason": reason, "automatic": reason.startswith("paper_auto"),
         "stop_pct": round(stop_pct, 3),
     })
+    notify(f"KÖP {symbol} (papper)",
+           f"Köpte {symbol} för {amount:.0f} kr à {price_usd:,.6g} USD. Stopp {stop_pct:.1f} % under köppriset. "
+           f"Strategi: {STRATEGY}.", "green_circle")
     return True, "simulerat köp registrerat"
 
 
@@ -901,6 +926,21 @@ def sell_paper(symbol: str, price_usd: float, fx: float, reason: str) -> tuple[b
     learning.setdefault("outcomes", []).append({"time": utc_now(), "pnl_sek": round(pnl, 4), "return_pct": round((pnl / max(1e-9, float(pos.get("cost_sek", 0)))) * 100, 4)})
     learning["outcomes"] = learning["outcomes"][-60:]
     del state["positions"][symbol]
+    try:
+        opened = datetime.fromisoformat(str(pos.get("opened_at", "")).replace("Z", "+00:00")).timestamp()
+        held_h = max(0.0, time.time() - opened) / 3600
+    except Exception:
+        held_h = 0.0
+    reason_sv = {
+        "paper_auto_stop_loss": "stopp-loss", "paper_auto_trailing_stop": "följande stopp",
+        "paper_auto_channel_exit": "under 10-dagars lägsta", "paper_auto_trend_exit": "trenden bröts",
+        "paper_auto_mean_reached": "tillbaka vid snittet", "paper_auto_time_exit": "tidsgräns",
+    }.get(reason, reason)
+    ret_pct = pnl / max(1e-9, float(pos.get("cost_sek", 0))) * 100
+    notify(f"SÄLJ {symbol} (papper): {pnl:+.2f} kr",
+           f"Sålde {symbol} efter {held_h:.0f} h, {ret_pct:+.1f} %. Orsak: {reason_sv}. "
+           f"Totalt realiserat: {float(state.get('realized_pnl_sek', 0)):+.2f} kr.",
+           "white_check_mark" if pnl > 0 else "red_circle")
     return True, f"simulerad försäljning registrerad; resultat {pnl:.2f} kr"
 
 
@@ -1015,6 +1055,9 @@ def run_cycle() -> dict[str, Any]:
             if total_loss >= MAX_TOTAL_LOSS_SEK or day_loss >= MAX_DAILY_LOSS_SEK:
                 if not state.get("risk_halt"):
                     log.warning("Risk stop reached: total_loss=%.2f day_loss=%.2f", total_loss, day_loss)
+                    notify("Riskstopp aktiverat",
+                           f"Boten köper inget mer just nu (förlust idag {day_loss:.0f} kr, totalt {total_loss:.0f} kr). "
+                           "Säljregler fortsätter gälla.", "warning")
                 state["risk_halt"] = True
 
             if state.get("auto_enabled") and not state.get("risk_halt"):
@@ -1158,7 +1201,6 @@ def api_performance():
 # Backtest: replays the exact live rules (evaluate + next_stop_price) on
 # historical Coinbase candles. Read-only; never touches the paper portfolio.
 # ---------------------------------------------------------------------------
-BACKTEST_SYMBOLS = list(BASE_SYMBOLS)
 VARIANT_SETS: dict[str, list[tuple[str, dict[str, Any]]]] = {
     "standard": [
         ("Aktiv strategi", {}),
@@ -1173,6 +1215,12 @@ VARIANT_SETS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("Breakout 55/20 + BTC-filter", {"strategy": "breakout", "entry_days": 55, "exit_days": 20}),
         ("Mean reversion (timme)", {"strategy": "meanrev"}),
         ("Mean reversion + BTC-filter", {"strategy": "meanrev", "use_btc_filter": True}),
+    ],
+    "universe": [
+        ("Breakout 20/10, 8 mynt", {"strategy": "breakout", "universe": "core"}),
+        ("Breakout 20/10, 20 mynt", {"strategy": "breakout", "universe": "wide"}),
+        ("Breakout 55/20, 8 mynt", {"strategy": "breakout", "entry_days": 55, "exit_days": 20, "universe": "core"}),
+        ("Breakout 55/20, 20 mynt", {"strategy": "breakout", "entry_days": 55, "exit_days": 20, "universe": "wide"}),
     ],
 }
 _backtest: dict[str, Any] = {"status": "idle", "progress": "", "started_at": None,
@@ -1377,10 +1425,17 @@ def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "stand
     now_hour = int(time.time()) // 3600 * 3600
     end_ts = min(now_hour, int(end_ts) // 3600 * 3600) if end_ts else now_hour
     start_ts = end_ts - days * 86400
+    variants = list(VARIANT_SETS.get(variant_set, VARIANT_SETS["standard"]))
+    if custom:
+        variants.append(("Egen variant", custom))
+    symbols: list[str] = []
+    for _, overrides in variants:
+        symbols.extend(universe_symbols(str(overrides.get("universe", UNIVERSE))))
+    symbols = list(dict.fromkeys(symbols))
     prepared: dict[str, dict[str, Any]] = {}
     missing = []
-    for n, sym in enumerate(BACKTEST_SYMBOLS, 1):
-        _backtest["progress"] = f"{label}Hämtar kurshistorik {n}/{len(BACKTEST_SYMBOLS)}: {sym}"
+    for n, sym in enumerate(symbols, 1):
+        _backtest["progress"] = f"{label}Hämtar kurshistorik {n}/{len(symbols)}: {sym}"
         try:
             hourly = fetch_history(sym, CANDLE_SECONDS, start_ts - 400 * 3600, end_ts)
             daily = fetch_history(sym, DAILY_CANDLE_SECONDS, start_ts - 150 * 86400, end_ts)
@@ -1391,15 +1446,15 @@ def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "stand
         except Exception as exc:
             missing.append(f"{sym} ({str(exc)[:60]})")
 
-    variants = list(VARIANT_SETS.get(variant_set, VARIANT_SETS["standard"]))
-    if custom:
-        variants.append(("Egen variant", custom))
     results = []
     for n, (name, overrides) in enumerate(variants, 1):
         _backtest["progress"] = f"{label}Simulerar {n}/{len(variants)}: {name}"
         p = strategy_params(overrides)
-        results.append({"name": name, "strategy": p["strategy"], "overrides": overrides,
-                        **simulate(prepared, start_ts, end_ts, p, keep_trades=(n == 1))})
+        uni = str(overrides.get("universe", UNIVERSE))
+        subset = {s: prepared[s] for s in universe_symbols(uni) if s in prepared}
+        results.append({"name": name, "strategy": p["strategy"], "universe": uni, "coins": len(subset),
+                        "overrides": overrides,
+                        **simulate(subset, start_ts, end_ts, p, keep_trades=(n == 1))})
 
     def hold(sym: str) -> float | None:
         d = prepared.get(sym)
@@ -1412,7 +1467,7 @@ def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "stand
     valid = [v for v in holds.values() if v is not None]
     return {
         "days": days, "from": _iso(start_ts), "to": _iso(end_ts), "variant_set": variant_set,
-        "active_strategy": STRATEGY,
+        "active_strategy": STRATEGY, "active_universe": UNIVERSE,
         "symbols": list(prepared), "missing_symbols": missing,
         "start_equity": START_BALANCE_SEK,
         "limits": {"max_open_positions": MAX_OPEN_POSITIONS, "max_trade_sek": MAX_TRADE_SEK,
@@ -1443,7 +1498,8 @@ def _backtest_worker(job: dict[str, Any]) -> None:
             for k, (name, start, end) in enumerate(RESEARCH_PERIODS, 1):
                 end_ts = _parse_day(end)
                 days = int(((end_ts or time.time()) - _parse_day(start)) / 86400) if start else 365
-                res = run_backtest(days, end_ts, "research", None, label=f"Period {k}/{len(RESEARCH_PERIODS)} ({name}): ")
+                res = run_backtest(days, end_ts, job.get("set", "research"), None,
+                                   label=f"Period {k}/{len(RESEARCH_PERIODS)} ({name}): ")
                 res["period_name"] = name
                 runs.append(res)
                 _backtest["runs"] = list(runs)
@@ -1496,8 +1552,24 @@ def backtest_start(request: Request, days: int = 180, end: str | None = None, se
 
 @app.get("/backtest/research")
 def backtest_research():
-    start_backtest({"mode": "research"})
+    start_backtest({"mode": "research", "set": "research"})
     return Response(status_code=303, headers={"Location": "/backtest"})
+
+
+@app.get("/backtest/universe")
+def backtest_universe():
+    start_backtest({"mode": "research", "set": "universe"})
+    return Response(status_code=303, headers={"Location": "/backtest"})
+
+
+@app.get("/api/notify/test")
+def api_notify_test():
+    channels = notifications_configured()
+    if not channels:
+        return {"ok": False, "channels": [], "message": "Inga notiser inställda. Sätt NTFY_TOPIC i Render."}
+    errors = _send_notification("Testnotis från kryptoboten",
+                                f"Notiserna fungerar. Strategi: {STRATEGY}, mynt: {UNIVERSE}.", "bell")
+    return {"ok": not errors, "channels": channels, "errors": errors}
 
 
 @app.get("/api/backtest")
@@ -1519,7 +1591,7 @@ def api_backtest_summary():
     holds = [{"period": r.get("period_name") or r["from"][:10], "btc_hold_pct": r["buy_and_hold_pct"]["BTC"],
               "basket_hold_pct": r["buy_and_hold_pct"]["basket_equal_weight"]} for r in runs]
     return {"status": _backtest["status"], "progress": _backtest["progress"], "error": _backtest["error"],
-            "active_strategy": STRATEGY, "buy_and_hold": holds, "rows": rows}
+            "active_strategy": STRATEGY, "active_universe": UNIVERSE, "buy_and_hold": holds, "rows": rows}
 
 
 def _fmt(value: Any, suffix: str = "") -> str:
@@ -1560,11 +1632,13 @@ def backtest_page():
     out = [f"<!doctype html><html lang='sv'><head><meta charset='utf-8'>"
            f"<meta name='viewport' content='width=device-width,initial-scale=1'>{refresh}"
            f"<title>Backtest</title><style>{css}</style></head><body><h1>Backtest av strategin</h1>",
-           f"<div class='muted'>Aktiv strategi i boten: <b>{_html.escape(STRATEGY)}</b></div>",
+           f"<div class='muted'>Aktiv strategi i boten: <b>{_html.escape(STRATEGY)}</b> · mynt: "
+           f"<b>{_html.escape(UNIVERSE)}</b> ({len(universe_symbols(UNIVERSE))} st)</div>",
            "<div><a class='btn' href='/backtest/start?days=90'>Testa 90 dagar</a>"
            "<a class='btn' href='/backtest/start?days=180'>Testa 180 dagar</a>"
            "<a class='btn' href='/backtest/start?days=365'>Testa 365 dagar</a>"
-           "<a class='btn btn2' href='/backtest/research'>Jämför alla strategier 2023–nu</a></div>"]
+           "<a class='btn btn2' href='/backtest/research'>Jämför alla strategier 2023–nu</a>"
+           "<a class='btn btn2' href='/backtest/universe'>Jämför 8 vs 20 mynt 2023–nu</a></div>"]
     if b["status"] == "running":
         out.append(f"<div class='box'>⏳ Pågår: {_html.escape(str(b['progress']))}<br>"
                    "<span class='muted'>Sidan uppdateras automatiskt. Det kan ta upp till 15 minuter.</span></div>")
@@ -1674,6 +1748,8 @@ def api_status():
                 "max_scan_markets": MAX_SCAN_MARKETS, "min_24h_quote_volume_usd": MIN_24H_QUOTE_VOLUME_USD,
                 "persistent_storage": "postgres" if DATABASE_URL else "ephemeral_file",
                 "available_strategies": list(STRATEGY_PRESETS),
+                "universe": UNIVERSE, "universe_symbols": universe_symbols(UNIVERSE),
+                "notifications": notifications_configured(),
             }, **snap,
         }
 
