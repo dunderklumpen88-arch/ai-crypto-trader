@@ -447,9 +447,7 @@ def _market_stats(product_id: str) -> tuple[str, float]:
 
 
 def get_available_symbols(force: bool = False) -> list[str]:
-    """The fixed, configured universe (UNIVERSE=core|wide), limited to markets
-    that are online on Coinbase. Live trading scans exactly the coins the
-    backtest was run on, plus any coin we still hold."""
+    """The fixed, configured universe (UNIVERSE=core|wide), limited to markets that are online on Coinbase. Live trading scans exactly the coins the backtest was run on, plus any coin we still hold."""
     global SYMBOLS
     now = time.time()
     wanted = universe_symbols(UNIVERSE)
@@ -478,11 +476,7 @@ _daily_cache: dict[str, Any] = {}
 
 
 def get_candles(symbol: str, granularity: int = CANDLE_SECONDS) -> list[list[float]]:
-    """Closed Coinbase candles, oldest first: [time, low, high, open, close, volume].
-
-    The candle that is still forming is dropped, so signals never change
-    mid-candle and every decision uses finished data only.
-    """
+    """Closed Coinbase candles, oldest first: [time, low, high, open, close, volume]. The candle that is still forming is dropped, so signals never change mid-candle and every decision uses finished data only. """
     product = urllib.parse.quote(symbol + PRODUCT_SUFFIX, safe="-")
     raw = public_get(
         f"https://api.exchange.coinbase.com/products/{product}/candles?granularity={granularity}"
@@ -594,8 +588,7 @@ if STRATEGY not in STRATEGY_PRESETS:
 
 
 def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-    """All strategy knobs in one place. Live trading and the backtest both use
-    these, so a backtest result describes exactly the rules the bot runs."""
+    """All strategy knobs in one place. Live trading and the backtest both use these, so a backtest result describes exactly the rules the bot runs."""
     overrides = dict(overrides or {})
     name = str(overrides.pop("strategy", STRATEGY)).lower()
     if name not in STRATEGY_PRESETS:
@@ -614,8 +607,7 @@ def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     return p
 
 
-def next_stop_price(entry: float, stop_pct: float, current_stop: float, high: float,
-                    atr_pct: float, p: dict[str, Any]) -> float:
+def next_stop_price(entry: float, stop_pct: float, current_stop: float, high: float, atr_pct: float, p: dict[str, Any]) -> float:
     """Stop only ever moves up: break-even (+costs) at +1R, ATR trail later."""
     r_unit = entry * stop_pct / 100.0
     peak_r = (high - entry) / r_unit if r_unit > 0 else 0.0
@@ -665,8 +657,7 @@ def prepare_market(hourly: list[list[float]], daily: list[list[float]]) -> dict[
     }
 
 
-def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
-             new_daily_bar: bool = True) -> dict[str, Any] | None:
+def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any], new_daily_bar: bool = True) -> dict[str, Any] | None:
     """Entry conditions + exit signal for hourly bar i and last closed day j."""
     if i < 60 or j < 0:
         return None
@@ -859,8 +850,7 @@ def check_day() -> None:
         state["risk_halt"] = total_loss >= MAX_TOTAL_LOSS_SEK
 
 
-def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: str,
-              stop_pct: float | None = None, atr_pct: float | None = None) -> tuple[bool, str]:
+def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: str, stop_pct: float | None = None, atr_pct: float | None = None) -> tuple[bool, str]:
     if REAL_ORDERS_ENABLED or MODE != "PAPER ONLY":
         return False, "Säkerhetsstopp: endast PAPER ONLY tillåts"
     if symbol in state.get("positions", {}):
@@ -999,8 +989,7 @@ def _live_price_usd(symbol: str, fallback: float | None) -> float | None:
 
 
 def manage_open_positions(signals: list[dict[str, Any]], fx: float) -> None:
-    """Exits: fixed ATR stop, break-even and trailing per strategy, the
-    strategy's own exit signal and a time stop (same rules as the backtest)."""
+    """Exits: fixed ATR stop, break-even and trailing per strategy, the strategy's own exit signal and a time stop (same rules as the backtest)."""
     by_symbol = {s["symbol"]: s for s in signals}
     p = strategy_params()
     for symbol, pos in list(state.get("positions", {}).items()):
@@ -1268,9 +1257,7 @@ def _day_index(d: dict[str, Any], t: int) -> int:
     return bisect.bisect_right(d["day_avail"], t) - 1
 
 
-def simulate(prepared: dict[str, dict[str, Any]], start_ts: int, end_ts: int,
-             p: dict[str, Any], start_equity: float = START_BALANCE_SEK,
-             keep_trades: bool = True) -> dict[str, Any]:
+def simulate(prepared: dict[str, dict[str, Any]], start_ts: int, end_ts: int, p: dict[str, Any], start_equity: float = START_BALANCE_SEK, keep_trades: bool = True) -> dict[str, Any]:
     cash = start_equity
     positions: dict[str, dict[str, Any]] = {}
     trades: list[dict[str, Any]] = []
@@ -1420,8 +1407,7 @@ def simulate(prepared: dict[str, dict[str, Any]], start_ts: int, end_ts: int,
     return out
 
 
-def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "standard",
-                 custom: dict[str, Any] | None = None, label: str = "") -> dict[str, Any]:
+def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "standard", custom: dict[str, Any] | None = None, label: str = "") -> dict[str, Any]:
     now_hour = int(time.time()) // 3600 * 3600
     end_ts = min(now_hour, int(end_ts) // 3600 * 3600) if end_ts else now_hour
     start_ts = end_ts - days * 86400
@@ -1530,8 +1516,7 @@ _CUSTOM_KEYS = ("pullback_rsi", "max_entry_rsi", "max_extension_atr", "stop_atr_
 
 
 @app.get("/backtest/start")
-def backtest_start(request: Request, days: int = 180, end: str | None = None, set: str = "standard",
-                   strategy: str | None = None):
+def backtest_start(request: Request, days: int = 180, end: str | None = None, set: str = "standard", strategy: str | None = None):
     days = max(30, min(730, int(days)))
     custom: dict[str, Any] = {}
     for key in _CUSTOM_KEYS:
