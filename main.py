@@ -42,7 +42,7 @@ except Exception as exc:
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "49.1.0-breakout-slow"
+APP_VERSION = "50.0.0-btc-filter-variants"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -588,6 +588,23 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
         "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
         "use_btc_filter": True, "use_coin_daily_filter": False, "max_cost_share_of_stop": 0.4,
     },
+    # Som breakout_slow, men myntets egen dagstrend ersätter BTC-filtret.
+    "breakout_slow_own": {
+        "entry_days": 55, "exit_days": 20,
+        "stop_atr_mult": 2.0, "min_stop_pct": 5.0, "max_stop_pct": 20.0,
+        "breakeven_at_r": 1.0, "trail_start_r": 1.0, "trail_atr_mult": 3.0,
+        "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
+        "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
+    },
+    # Eget trendfilter + myntet måste ha gått bättre än BTC senaste 30 dagarna.
+    "breakout_slow_rs": {
+        "entry_days": 55, "exit_days": 20,
+        "stop_atr_mult": 2.0, "min_stop_pct": 5.0, "max_stop_pct": 20.0,
+        "breakeven_at_r": 1.0, "trail_start_r": 1.0, "trail_atr_mult": 3.0,
+        "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
+        "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
+        "use_relative_strength": True,
+    },
     # Köp kraftigt översålt på timgrafen, sälj när priset är tillbaka vid snittet.
     "meanrev": {
         "entry_rsi": 25.0, "entry_dev_atr": 2.0,
@@ -614,6 +631,7 @@ def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
         "fee_rate": FEE_RATE, "slippage_pct": ESTIMATED_SPREAD_SLIPPAGE_PCT,
         "risk_per_trade_pct": RISK_PER_TRADE_PCT, "max_trade": min(MAX_TRADE_SEK, MAX_POSITION_SEK),
         "max_open_positions": MAX_OPEN_POSITIONS, "cooldown_seconds": COOLDOWN_SECONDS,
+        "use_relative_strength": False, "rs_days": 30,
         **STRATEGY_PRESETS[name],
     }
     for key, value in overrides.items():
@@ -670,12 +688,26 @@ def prepare_market(hourly: list[list[float]], daily: list[list[float]]) -> dict[
         "tindex": {int(r[0]): i for i, r in enumerate(hourly)},
         "daily": daily, "dcloses": dcl, "dhighs": dhi, "dlows": dlo, "de50": de50,
         "datr": _atr_series(dhi, dlo, dcl),
-        "day_ok": day_ok, "day_avail": [a for a, _ in day_ok],
+        "day_ok": day_ok, "day_avail": [a for a, _ in day_ok], "is_btc": False,
     }
 
 
+def daily_return(d: dict[str, Any], j: int, days: int) -> float | None:
+    if j - days < 0:
+        return None
+    base = d["dcloses"][j - days]
+    return d["dcloses"][j] / base - 1 if base else None
+
+
+def _stronger_than_btc(d: dict[str, Any], j: int, btc_ret: float | None, p: dict[str, Any]) -> bool:
+    if not p.get("use_relative_strength") or d.get("is_btc"):
+        return True
+    coin_ret = daily_return(d, j, int(p["rs_days"]))
+    return coin_ret is not None and btc_ret is not None and coin_ret > btc_ret
+
+
 def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
-             new_daily_bar: bool = True) -> dict[str, Any] | None:
+             new_daily_bar: bool = True, btc_rs_return: float | None = None) -> dict[str, Any] | None:
     """Entry conditions + exit signal for hourly bar i and last closed day j."""
     if i < 60 or j < 0:
         return None
@@ -710,7 +742,7 @@ def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
                 "trail_atr_pct": atr_pct, "exit_signal": exit_signal, "exit_reason": "trend_exit",
                 "trend_broken": trend_broken, "atr_pct": atr_pct}
 
-    if s in ("breakout", "breakout_slow"):
+    if s.startswith("breakout"):
         n, m = int(p["entry_days"]), int(p["exit_days"])
         if j < max(n, m, 20) + 1:
             return None
@@ -723,6 +755,7 @@ def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
             "btc_daily_uptrend": btc_cond,
             "coin_daily_uptrend": coin_cond,
             "new_daily_high": dclose > prior_high,
+            "stronger_than_btc": _stronger_than_btc(d, j, btc_rs_return, p),
             "fresh_daily_close": bool(new_daily_bar),
             "costs_small_vs_risk": cost <= p["max_cost_share_of_stop"] * stop_pct,
         }
@@ -760,6 +793,7 @@ _CONDITION_LABELS = {
     "fresh_daily_close": "väntar på dagsstängning",
     "oversold_rsi": "inte översålt",
     "stretched_below_mean": "priset är inte tillräckligt långt under snittet",
+    "stronger_than_btc": "myntet har inte gått bättre än BTC senaste 30 dagarna",
 }
 
 
@@ -792,11 +826,13 @@ def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dic
         raise RuntimeError(f"not_enough_candles:{len(hourly)}")
     daily = get_daily_rows(symbol)
     d = prepare_market(hourly, daily)
+    d["is_btc"] = symbol == "BTC"
     i, j = len(hourly) - 1, len(daily) - 1
     coin_daily = daily_trend(symbol)
     btc_ok = bool((btc_regime or {}).get("ok")) if symbol != "BTC" else bool(coin_daily.get("ok"))
     p = strategy_params()
-    ev = evaluate(d, i, j, btc_ok, p, new_daily_bar=True)
+    btc_ret = (btc_regime or {}).get("rs_return") if symbol != "BTC" else daily_return(d, j, int(p["rs_days"]))
+    ev = evaluate(d, i, j, btc_ok, p, new_daily_bar=True, btc_rs_return=btc_ret)
     if ev is None:
         raise RuntimeError("not_enough_history")
     conditions = ev["conditions"]
@@ -975,7 +1011,11 @@ def run_scan() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     signals, errors = [], []
     symbols = get_available_symbols()
     try:
-        btc_regime = daily_trend("BTC")
+        btc_regime = dict(daily_trend("BTC"))
+        btc_closes = [r[4] for r in get_daily_rows("BTC")]
+        rs_days = int(strategy_params()["rs_days"])
+        if len(btc_closes) > rs_days and btc_closes[-1 - rs_days]:
+            btc_regime["rs_return"] = btc_closes[-1] / btc_closes[-1 - rs_days] - 1
     except Exception as exc:
         btc_regime = {"ok": False, "reason": f"BTC-dagsdata saknas: {str(exc)[:120]}"}
         errors.append({"symbol": "BTC_REGIME", "error": str(exc)[:180]})
@@ -1225,6 +1265,12 @@ VARIANT_SETS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("Mean reversion (timme)", {"strategy": "meanrev"}),
         ("Mean reversion + BTC-filter", {"strategy": "meanrev", "use_btc_filter": True}),
     ],
+    "btcfilter": [
+        ("Med BTC-filter (nuvarande)", {"strategy": "breakout_slow", "universe": "wide"}),
+        ("Eget trendfilter i stället för BTC", {"strategy": "breakout_slow_own", "universe": "wide"}),
+        ("Eget trendfilter + starkare än BTC", {"strategy": "breakout_slow_rs", "universe": "wide"}),
+        ("Inga filter alls", {"strategy": "breakout_slow", "universe": "wide", "use_btc_filter": False}),
+    ],
     "universe": [
         ("Breakout 20/10, 8 mynt", {"strategy": "breakout", "universe": "core"}),
         ("Breakout 20/10, 20 mynt", {"strategy": "breakout", "universe": "wide"}),
@@ -1309,16 +1355,19 @@ def simulate(prepared: dict[str, dict[str, Any]], start_ts: int, end_ts: int,
         bar_start = t - 3600
         new_day = t % 86400 == 0
         cur = {s: d["tindex"].get(bar_start) for s, d in prepared.items()}
-        btc_ok = False
+        btc_ok, btc_ret = False, None
         if "BTC" in prepared:
             jb = _day_index(prepared["BTC"], t)
             btc_ok = jb >= 0 and bool(prepared["BTC"]["day_ok"][jb][1])
+            btc_ret = daily_return(prepared["BTC"], jb, int(p["rs_days"])) if jb >= 0 else None
         evals: dict[str, Any] = {}
 
         def ev_for(sym: str, i: int) -> Any:
             if sym not in evals:
                 d = prepared[sym]
-                evals[sym] = evaluate(d, i, _day_index(d, t), btc_ok, p, new_daily_bar=new_day)
+                jd = _day_index(d, t)
+                evals[sym] = evaluate(d, i, jd, btc_ok, p, new_daily_bar=new_day,
+                                      btc_rs_return=None if sym == "BTC" else btc_ret)
             return evals[sym]
 
         # 1) exits (stop checked against the bar's low first = conservative)
@@ -1452,6 +1501,7 @@ def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "stand
                 missing.append(sym)
                 continue
             prepared[sym] = prepare_market(hourly, daily)
+            prepared[sym]["is_btc"] = sym == "BTC"
         except Exception as exc:
             missing.append(f"{sym} ({str(exc)[:60]})")
 
@@ -1565,6 +1615,12 @@ def backtest_research():
     return Response(status_code=303, headers={"Location": "/backtest"})
 
 
+@app.get("/backtest/btcfilter")
+def backtest_btcfilter():
+    start_backtest({"mode": "research", "set": "btcfilter"})
+    return Response(status_code=303, headers={"Location": "/backtest"})
+
+
 @app.get("/backtest/universe")
 def backtest_universe():
     start_backtest({"mode": "research", "set": "universe"})
@@ -1647,7 +1703,8 @@ def backtest_page():
            "<a class='btn' href='/backtest/start?days=180'>Testa 180 dagar</a>"
            "<a class='btn' href='/backtest/start?days=365'>Testa 365 dagar</a>"
            "<a class='btn btn2' href='/backtest/research'>Jämför alla strategier 2023–nu</a>"
-           "<a class='btn btn2' href='/backtest/universe'>Jämför 8 vs 20 mynt 2023–nu</a></div>"]
+           "<a class='btn btn2' href='/backtest/universe'>Jämför 8 vs 20 mynt 2023–nu</a>"
+           "<a class='btn btn2' href='/backtest/btcfilter'>Testa utan BTC-filter 2023–nu</a></div>"]
     if b["status"] == "running":
         out.append(f"<div class='box'>⏳ Pågår: {_html.escape(str(b['progress']))}<br>"
                    "<span class='muted'>Sidan uppdateras automatiskt. Det kan ta upp till 15 minuter.</span></div>")
