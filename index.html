@@ -5,12 +5,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b1020">
-<title>AI Crypto Trader — Smart</title>
+<title>AI Crypto Trader</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
 :root{color-scheme:dark;--bg:#080d19;--panel:#111a2b;--panel2:#162238;--line:#27364d;--muted:#9cabc4;--text:#edf3ff;--blue:#5685ff;--green:#5ce0ac;--red:#ff7f8c;--amber:#ffd27d}
 *{box-sizing:border-box}
-body{margin:0;background:radial-gradient(ellipse at top,#142348 0,#080d19 42rem);color:var(--text);font:15px/1.45 system-ui,-apple-system,sans-serif}
+body{margin:0;overflow-x:hidden;background:radial-gradient(ellipse at top,#142348 0,#080d19 42rem);color:var(--text);font:15px/1.45 system-ui,-apple-system,sans-serif}
 header{padding:24px 18px 22px;border-bottom:1px solid #263655;background:linear-gradient(130deg,#172b58,#111b34 70%)}
 .head{max-width:1040px;margin:auto;display:flex;justify-content:space-between;gap:16px;align-items:center}
 h1{font-size:clamp(23px,5vw,34px);margin:0;letter-spacing:-.04em}
@@ -29,6 +29,7 @@ main{max-width:1040px;margin:auto;padding:15px 14px 36px}
 .negative{color:var(--red)!important}
 .warning{color:var(--amber)!important}
 .layout{display:grid;grid-template-columns:minmax(0,1.5fr) minmax(270px,1fr);gap:12px}
+.layout>div{min-width:0}
 .panel{padding:17px;margin-bottom:12px;min-width:0}
 .panelhead{display:flex;justify-content:space-between;align-items:flex-start;gap:12px;margin-bottom:14px}
 .chartwrap{height:260px;position:relative}
@@ -64,6 +65,21 @@ input,select{width:100%}
 .rowform{display:grid;grid-template-columns:1fr 1fr;gap:9px}
 .status{font-size:12px;color:var(--muted);overflow-wrap:anywhere;margin-top:9px}
 .foot{text-align:center;color:var(--muted);font-size:11px;padding:18px}
+.statusbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:11px 14px;margin:0 0 12px;border:1px solid var(--line);border-radius:14px;background:#0c1526;font-size:13px}
+.statusbar .chip{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:99px;background:#1a2740;max-width:100%;overflow-wrap:anywhere}
+.statusbar .chip b{font-weight:800}
+.chip .dot.bad{background:var(--red)}.chip .dot.warn{background:var(--amber)}
+.poscard{border:1px solid var(--line);border-radius:13px;padding:12px;margin-top:9px;background:#0c1526}
+.poshead{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.poshead .coin{font-size:17px}
+.pospnl{font-size:18px;font-weight:800}
+.posgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:9px;font-size:12px}
+.posgrid .label{color:var(--muted);font-size:11px}
+.bar{height:6px;border-radius:99px;background:#24334b;overflow:hidden;margin-top:6px}
+.bar>span{display:block;height:100%;background:var(--blue);border-radius:99px}
+.near{display:grid;grid-template-columns:52px minmax(0,1fr) auto;gap:10px;align-items:center;padding:10px 0;border-bottom:1px solid var(--line)}
+.near:last-child{border-bottom:0}
+.empty{color:var(--muted);font-size:13px;padding:6px 0}
 @media(max-width:700px){
 .head{align-items:flex-start;flex-direction:column}
 .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -93,8 +109,24 @@ input,select{width:100%}
 <div class="metric"><div class="label">Registrerade affärer</div><strong id="tradesCount">—</strong><div class="sub" id="fees">Avgifter: —</div></div>
 </section>
 
+<div class="statusbar" id="statusbar"><span class="chip">Hämtar status…</span></div>
+
 <section class="layout">
 <div>
+<div class="panel">
+<div class="panelhead">
+<div><h2>Innehav</h2><div class="sub" id="posSub">Öppna simulerade affärer just nu</div></div>
+</div>
+<div id="posCards"><div class="empty">Laddar…</div></div>
+</div>
+
+<div class="panel">
+<div class="panelhead">
+<div><h2>Närmast att köpa</h2><div class="sub">Mynten som uppfyller flest köpvillkor, och vad som saknas</div></div>
+</div>
+<div id="nearBuy"><div class="empty">Laddar…</div></div>
+</div>
+
 <div class="panel">
 <div class="panelhead">
 <div><h2>Portföljens utveckling</h2><div class="sub">Historiska snapshots från paper trading</div></div>
@@ -110,7 +142,7 @@ input,select{width:100%}
 
 <div class="panel">
 <div class="panelhead">
-<div><h2>Marknadens signaler</h2><div class="sub">Trend, momentum, RSI och volym vägs samman</div></div>
+<div><h2>Alla mynt</h2><div class="sub">Senaste skanningen av hela listan</div></div>
 <button class="secondary" onclick="loadScan()">Skanna nu</button>
 </div>
 <div id="signals"><div class="status">Hämtar marknadsdata…</div></div>
@@ -149,27 +181,18 @@ input,select{width:100%}
 </div>
 
 <div class="panel">
-<h2>AI-marknadsbedömning</h2>
-<p class="sub">Förklaring till hur signalerna bedöms</p>
+<h2>Mer</h2>
+<div class="sub">Sällan använda inställningar och detaljer</div>
+<details>
+<summary>Statistik</summary>
 <div class="grid2" style="margin-top:12px">
 <div class="tinycard"><div class="label">Köp-kandidater</div><strong id="buyCandidates">—</strong></div>
 <div class="tinycard"><div class="label">Riskläge</div><strong id="riskState">—</strong></div>
 <div class="tinycard"><div class="label">Vinstaffärer</div><strong id="winRate">—</strong></div>
-<div class="tinycard"><div class="label">Avgift per sida</div><strong id="feeRate">—</strong></div>
+<div class="tinycard"><div class="label">Betalda avgifter</div><strong id="feeRate">—</strong></div>
 </div>
-<div class="status" id="aiExplanation">Multi-factor analys laddas…</div>
-</div>
-
-<div class="panel">
-<h2>Innehav</h2>
-<div class="sub">Aktuella simulerade positioner</div>
-<div class="scroll" style="margin-top:8px">
-<table>
-<thead><tr><th>Valuta</th><th>Antal</th><th>Värde</th></tr></thead>
-<tbody id="positions"><tr><td colspan="3">Laddar…</td></tr></tbody>
-</table>
-</div>
-
+<div class="status" id="aiExplanation">Boten följer fasta regler (strategi visas i statusraden). Köp sker bara när alla villkor är uppfyllda; stoppen kontrolleras mot livepriset mellan skanningarna.</div>
+</details>
 <details>
 <summary>Manuell simulerad order</summary>
 <div class="rowform">
@@ -187,11 +210,9 @@ input,select{width:100%}
 </div>
 <div id="orderStatus" class="status">Manuell order kräver admin-token om sådan är inställd.</div>
 </details>
-</div>
-
-<div class="panel">
-<h2>Anslutning & säkerhet</h2>
-<div class="sub">Token lagras endast i aktuell webbsession.</div>
+<details>
+<summary>Anslutning &amp; säkerhet</summary>
+<div class="sub" style="margin-top:8px">Token lagras endast i aktuell webbsession.</div>
 <label for="apiBase">Backend-URL</label>
 <input id="apiBase" type="url" placeholder="https://din-render-tjanst.onrender.com">
 <label for="adminToken">Admin-token (PAPER_API_TOKEN)</label>
@@ -202,6 +223,7 @@ input,select{width:100%}
 <button class="secondary" onclick="clearToken()">Rensa token</button>
 </div>
 <div class="status" id="connectionStatus">Ansluter…</div>
+</details>
 </div>
 </div>
 </section>
@@ -218,6 +240,7 @@ const DEFAULT_API='https://ai-crypto-trader-f8cz.onrender.com';
 let equityChart=null, historyData=[], portfolioData={}, scanData={};
 
 const sek=n=>n==null||!Number.isFinite(Number(n))?'—':Number(n).toLocaleString('sv-SE',{style:'currency',currency:'SEK',maximumFractionDigits:2});
+const price=n=>{n=Number(n);if(n==null||!Number.isFinite(n))return '—';const a=Math.abs(n);const d=a>=100?2:a>=1?3:Math.min(10,Math.max(2,2-Math.floor(Math.log10(a||1))+2));return n.toLocaleString('sv-SE',{maximumFractionDigits:d,minimumFractionDigits:a>=100?2:0})+' kr'};
 const fmtNum=n=>n==null||!Number.isFinite(Number(n))?'—':Number(n).toLocaleString('sv-SE',{maximumFractionDigits:6});
 
 function storedApiBase(){try{return localStorage.getItem('aiCryptoTraderApiBase')||''}catch(_){return ''}}
@@ -304,10 +327,6 @@ $('pnlPct').textContent=(start?pnl/start*100:0).toLocaleString('sv-SE',{maximumF
 $('tradesCount').textContent=d.trade_count??(d.trades||[]).length;
 $('fees').textContent='Avgifter: '+sek(d.fees_paid_sek);
 
-const holds=d.holdings||{};
-const prices=d.position_values_sek||{};
-const rows=Object.entries(holds).map(([s,h])=>'<tr><td><b>'+esc(s)+'</b></td><td>'+fmtNum(h.quantity)+'</td><td>'+sek(prices[s]??h.quantity*(Number(d.prices_sek?.[s])||0))+'</td></tr>');
-$('positions').innerHTML=rows.join('')||'<tr><td colspan="3">Inga öppna innehav.</td></tr>';
 
 const trades=(d.trades||[]).slice().reverse();
 $('tradeRows').innerHTML=trades.slice(0,100).map(t=>'<tr><td>'+esc(t.time?new Date(t.time).toLocaleString('sv-SE'):'—')+'</td><td>'+esc(t.symbol)+'</td><td class="'+(t.side==='BUY'?'positive':'negative')+'">'+esc(t.side)+'</td><td>'+sek(t.amount_sek??t.gross_sek)+'</td><td class="'+(Number(t.realized_pnl_sek)>0?'positive':Number(t.realized_pnl_sek)<0?'negative':'')+'">'+(t.side==='SELL'?sek(t.realized_pnl_sek):'—')+'</td></tr>').join('')||'<tr><td colspan="5">Ingen historik ännu.</td></tr>';
@@ -361,21 +380,71 @@ y:{ticks:{color:'#9cabc4',callback:v=>Number(v).toLocaleString('sv-SE')+' kr'},g
 $('historyNote').textContent=arr.length?'Visar '+arr.length+' sparade värdepunkter. Historiken växer vid lyckade cykler.':'Ingen sparad historik ännu — grafen fylls på efter nästa lyckade skanning.';
 }
 
+const pct=n=>n==null||!Number.isFinite(Number(n))?'—':(Number(n)>0?'+':'')+Number(n).toLocaleString('sv-SE',{maximumFractionDigits:2})+' %';
+const clock=iso=>iso?new Date(iso).toLocaleTimeString('sv-SE',{hour:'2-digit',minute:'2-digit'}):'—';
+const ago=iso=>{if(!iso)return '—';const s=(Date.now()-new Date(iso).getTime())/1000;return s<90?Math.max(0,Math.round(s))+' s sedan':Math.round(s/60)+' min sedan'};
+
+function renderStatusbar(o){
+const err=o.last_error, stale=o.last_success&&(Date.now()-new Date(o.last_success).getTime())>3*o.interval_seconds*1000;
+const health=err?['bad','Fel: '+String(err).slice(0,80)]:!o.auto_enabled?['warn','Automatiken är stoppad']:o.risk_halt?['bad','Riskstopp aktivt']:stale?['warn','Ingen lyckad skanning på länge']:['','Allt fungerar'];
+$('statusbar').innerHTML=
+'<span class="chip"><span class="dot '+health[0]+'"></span><b>'+esc(health[1])+'</b></span>'+
+'<span class="chip">Strategi <b>'+esc(o.strategy)+'</b></span>'+
+'<span class="chip"><b>'+esc(o.coins)+'</b> mynt bevakas</span>'+
+'<span class="chip">Skanning '+esc(clock(o.last_success))+' · var '+Math.round(o.interval_seconds/60)+' min</span>'+
+'<span class="chip">Stoppvakt var '+esc(o.guard_seconds)+' s'+(o.guard_alive?'':' (ej igång)')+'</span>'+
+'<span class="chip">Innehav <b>'+o.positions.length+'/'+esc(o.max_open_positions)+'</b></span>';
+$('version').textContent=o.version||'';
+}
+
+function renderPositions(o){
+const ps=o.positions||[];
+$('posSub').textContent=ps.length?ps.length+' öppna affärer · stoppen kontrolleras var '+o.guard_seconds+' s':'Öppna simulerade affärer just nu';
+$('posCards').innerHTML=ps.map(p=>{
+const cls=p.pnl_sek>0?'positive':p.pnl_sek<0?'negative':'';
+const h=p.held_hours<48?p.held_hours.toLocaleString('sv-SE',{maximumFractionDigits:1})+' h':(p.held_hours/24).toLocaleString('sv-SE',{maximumFractionDigits:1})+' dagar';
+return '<div class="poscard"><div class="poshead"><span class="coin">'+esc(p.symbol)+'</span><span class="pospnl '+cls+'">'+(p.pnl_sek>0?'+':'')+sek(p.pnl_sek)+' <span style="font-size:13px">('+pct(p.pnl_pct)+')</span></span></div>'+
+'<div class="posgrid"><div><div class="label">Köpt för</div>'+sek(p.cost_sek)+'</div><div><div class="label">Värde nu</div>'+sek(p.value_sek)+'</div><div><div class="label">Ägd i</div>'+h+'</div>'+
+'<div><div class="label">Köppris</div>'+price(p.entry_price_sek)+'</div><div><div class="label">Pris nu</div>'+price(p.current_price_sek)+'</div>'+
+'<div><div class="label">'+(p.stop_is_profit?'Stopp (låser vinst)':'Stopp-loss')+'</div><span class="'+(p.stop_is_profit?'positive':'warning')+'">'+price(p.stop_price_sek)+'</span></div></div>'+
+'<div class="sigmeta" style="margin-top:7px">Säljs automatiskt om priset faller '+(p.stop_distance_pct!=null?p.stop_distance_pct.toLocaleString('sv-SE',{maximumFractionDigits:1})+' %':'—')+' till</div></div>';
+}).join('')||'<div class="empty">Inga öppna innehav. Boten köper när ett mynt uppfyller alla villkor.</div>';
+}
+
+function renderNearBuy(o){
+const n=o.near_buy||[];
+$('nearBuy').innerHTML=(o.buy_candidates?'<div class="note" style="margin:0 0 8px">'+o.buy_candidates+' mynt har köpsignal just nu.</div>':'')+
+n.map(x=>'<div class="near"><div class="coin">'+esc(x.symbol)+'</div><div><b>'+x.met+' av '+x.total+'</b> villkor<div class="bar"><span style="width:'+Math.round(x.met/Math.max(1,x.total)*100)+'%"></span></div><div class="sigmeta" style="margin-top:5px">Saknas: '+esc((x.missing||[]).join(', ')||'—')+'</div></div><div class="price">'+price(x.price_sek)+'<div class="sigmeta">'+pct(x.momentum_1h_pct)+' 1 h</div></div></div>').join('')||
+'<div class="empty">Väntar på första skanningen…</div>';
+}
+
+function renderSignals(arr){
+const rank={'KÖP':0,'SÄLJ':1,'AVVAKTA':2};
+arr=arr.slice().sort((a,b)=>(rank[a.signal]??3)-(rank[b.signal]??3)||Number(b.confidence||0)-Number(a.confidence||0));
+$('signals').innerHTML=arr.map(s=>
+'<div class="signal"><div class="coin">'+esc(s.symbol)+'</div><div><span class="badge '+(s.signal==='KÖP'?'buy':s.signal==='SÄLJ'?'sell':'wait')+'">'+esc(s.signal)+'</span><div class="sigmeta" style="margin-top:5px">'+esc(s.confidence)+'% av villkoren · RSI '+esc(s.rsi_14??'—')+'</div><div class="sigmeta">'+esc((s.block_reason||s.reason||'').slice(0,150))+'</div></div><div class="price">'+price(s.price_sek)+'<div class="sigmeta">'+pct(s.momentum_1h_pct)+'</div></div></div>'
+).join('')||'<div class="status">Inga signaler ännu.</div>';
+$('buyCandidates').textContent=arr.filter(s=>s.signal==='KÖP').length;
+$('scanned').textContent=arr.length;
+}
+
+async function refreshOverview(){
+try{
+const o=await api('/api/overview');
+renderStatusbar(o);renderPositions(o);renderNearBuy(o);renderSignals(o.signals||[]);
+if(o.last_run)$('lastRun').textContent=clock(o.last_run);
+}catch(e){
+$('statusbar').innerHTML='<span class="chip"><span class="dot bad"></span><b>Kan inte nå boten: '+esc(e.message)+'</b></span>';
+}
+}
+
 async function loadScan(){
-$('signals').innerHTML='<div class="status">Analyserar marknaden…</div>';
+$('signals').innerHTML='<div class="status">Skannar alla mynt, tar en stund…</div>';
 try{
 const d=await api('/api/scan');
 scanData=d;
 const arr=d.signals||[];
-const rank={'KÖP':0,'AVVAKTA':1,'SÄLJ':2};
-arr.sort((a,b)=>(rank[a.signal]??3)-(rank[b.signal]??3)||Number(b.confidence||0)-Number(a.confidence||0));
-$('signals').innerHTML=arr.slice(0,18).map(s=>
-'<div class="signal"><div class="coin">'+esc(s.symbol)+'</div><div><span class="badge '+(s.signal==='KÖP'?'buy':s.signal==='SÄLJ'?'sell':'wait')+'">'+esc(s.signal)+'</span><div class="sigmeta" style="margin-top:5px">'+esc(s.confidence)+'% styrka · RSI '+esc(s.rsi_14??'—')+'</div><div class="sigmeta">'+esc((s.reason||s.block_reason||'').slice(0,150))+'</div></div><div class="price">'+sek(s.price_sek)+'<div class="sigmeta">'+(Number(s.momentum_1h_pct)>0?'+':'')+esc(s.momentum_1h_pct??0)+'%</div></div></div>'
-).join('')||'<div class="status">Inga signaler tillgängliga.</div>';
-$('buyCandidates').textContent=arr.filter(s=>s.signal==='KÖP').length;
-$('scanned').textContent=arr.length;
-$('aiExplanation').textContent='Analysen kombinerar trend (EMA), momentum på flera intervall, RSI, volym och volatilitet. Köp kräver samstämmiga signaler och en uppskattad rörelse som klarar en förenklad kostnadströskel. Detta är regelbaserad analys, inte en tränad AI eller vinstgaranti.';
-if(d.updated_at)$('lastRun').textContent=new Date(d.updated_at).toLocaleTimeString('sv-SE');
+await refreshOverview();
 }catch(e){
 $('signals').innerHTML='<div class="status negative">Kunde inte skanna: '+esc(e.message)+'</div>';
 }
@@ -449,7 +518,7 @@ $('globalStatus').textContent='CSV-export misslyckades: '+e.message+' (kräver a
 }
 
 async function refreshAll(){
-await Promise.allSettled([refreshPortfolio(),refreshHistory(),refreshAuto()]);
+await Promise.allSettled([refreshPortfolio(),refreshHistory(),refreshAuto(),refreshOverview()]);
 await testConnection().catch(()=>{});
 }
 
@@ -457,9 +526,8 @@ await testConnection().catch(()=>{});
 const base=storedApiBase();
 $('apiBase').value=base||((location.protocol==='file:')?DEFAULT_API:location.origin);
 refreshAll();
-loadScan();
+setInterval(()=>refreshOverview(),30000);
 setInterval(()=>{refreshPortfolio().catch(()=>{});refreshHistory().catch(()=>{});refreshAuto().catch(()=>{})},60000);
-setInterval(()=>loadScan(),300000);
 })();
 </script>
 </body>
