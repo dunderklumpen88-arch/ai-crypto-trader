@@ -42,7 +42,7 @@ except Exception as exc:
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "51.0.0-hourly-momentum"
+APP_VERSION = "52.0.0-live-stop-guard-overview"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -70,6 +70,9 @@ MIN_NET_EXIT_PCT = ROUND_TRIP_COST_PCT
 CANDLE_SECONDS = 3600
 DAILY_CANDLE_SECONDS = 86400
 INTERVAL_SECONDS = max(300, int(os.getenv("AUTO_INTERVAL_SECONDS", "900")))
+# Stoppvakt: kontrollerar öppna innehavs stopp mot livepriset så här ofta (sekunder),
+# så att en nedgång säljs inom en halv minut i stället för vid nästa skanning.
+GUARD_SECONDS = max(10, int(os.getenv("GUARD_SECONDS", "30")))
 PULLBACK_RSI = float(os.getenv("PULLBACK_RSI", "42"))
 MAX_ENTRY_RSI = float(os.getenv("MAX_ENTRY_RSI", "65"))
 MAX_EXTENSION_ATR = float(os.getenv("MAX_EXTENSION_ATR", "0.75"))
@@ -451,7 +454,9 @@ def _market_stats(product_id: str) -> tuple[str, float]:
 
 
 def get_available_symbols(force: bool = False) -> list[str]:
-    """The fixed, configured universe (UNIVERSE=core|wide), limited to markets that are online on Coinbase. Live trading scans exactly the coins the backtest was run on, plus any coin we still hold."""
+    """The fixed, configured universe (UNIVERSE=core|wide), limited to markets
+    that are online on Coinbase. Live trading scans exactly the coins the
+    backtest was run on, plus any coin we still hold."""
     global SYMBOLS
     now = time.time()
     wanted = universe_symbols(UNIVERSE)
@@ -480,7 +485,11 @@ _daily_cache: dict[str, Any] = {}
 
 
 def get_candles(symbol: str, granularity: int = CANDLE_SECONDS) -> list[list[float]]:
-    """Closed Coinbase candles, oldest first: [time, low, high, open, close, volume]. The candle that is still forming is dropped, so signals never change mid-candle and every decision uses finished data only. """
+    """Closed Coinbase candles, oldest first: [time, low, high, open, close, volume].
+
+    The candle that is still forming is dropped, so signals never change
+    mid-candle and every decision uses finished data only.
+    """
     product = urllib.parse.quote(symbol + PRODUCT_SUFFIX, safe="-")
     raw = public_get(
         f"https://api.exchange.coinbase.com/products/{product}/candles?granularity={granularity}"
@@ -635,7 +644,8 @@ if STRATEGY not in STRATEGY_PRESETS:
 
 
 def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
-    """All strategy knobs in one place. Live trading and the backtest both use these, so a backtest result describes exactly the rules the bot runs."""
+    """All strategy knobs in one place. Live trading and the backtest both use
+    these, so a backtest result describes exactly the rules the bot runs."""
     overrides = dict(overrides or {})
     name = str(overrides.pop("strategy", STRATEGY)).lower()
     if name not in STRATEGY_PRESETS:
@@ -655,7 +665,8 @@ def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     return p
 
 
-def next_stop_price(entry: float, stop_pct: float, current_stop: float, high: float, atr_pct: float, p: dict[str, Any]) -> float:
+def next_stop_price(entry: float, stop_pct: float, current_stop: float, high: float,
+                    atr_pct: float, p: dict[str, Any]) -> float:
     """Stop only ever moves up: break-even (+costs) at +1R, ATR trail later."""
     r_unit = entry * stop_pct / 100.0
     peak_r = (high - entry) / r_unit if r_unit > 0 else 0.0
@@ -720,7 +731,8 @@ def _stronger_than_btc(d: dict[str, Any], j: int, btc_ret: float | None, p: dict
     return coin_ret is not None and btc_ret is not None and coin_ret > btc_ret
 
 
-def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any], new_daily_bar: bool = True, btc_rs_return: float | None = None) -> dict[str, Any] | None:
+def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
+             new_daily_bar: bool = True, btc_rs_return: float | None = None) -> dict[str, Any] | None:
     """Entry conditions + exit signal for hourly bar i and last closed day j."""
     if i < 60 or j < 0:
         return None
@@ -942,7 +954,8 @@ def check_day() -> None:
         state["risk_halt"] = total_loss >= MAX_TOTAL_LOSS_SEK
 
 
-def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: str, stop_pct: float | None = None, atr_pct: float | None = None) -> tuple[bool, str]:
+def buy_paper(symbol: str, amount: float, price_usd: float, fx: float, reason: str,
+              stop_pct: float | None = None, atr_pct: float | None = None) -> tuple[bool, str]:
     if REAL_ORDERS_ENABLED or MODE != "PAPER ONLY":
         return False, "Säkerhetsstopp: endast PAPER ONLY tillåts"
     if symbol in state.get("positions", {}):
@@ -1085,7 +1098,8 @@ def _live_price_usd(symbol: str, fallback: float | None) -> float | None:
 
 
 def manage_open_positions(signals: list[dict[str, Any]], fx: float) -> None:
-    """Exits: fixed ATR stop, break-even and trailing per strategy, the strategy's own exit signal and a time stop (same rules as the backtest)."""
+    """Exits: fixed ATR stop, break-even and trailing per strategy, the
+    strategy's own exit signal and a time stop (same rules as the backtest)."""
     by_symbol = {s["symbol"]: s for s in signals}
     p = strategy_params()
     for symbol, pos in list(state.get("positions", {}).items()):
@@ -1099,7 +1113,9 @@ def manage_open_positions(signals: list[dict[str, Any]], fx: float) -> None:
         r_unit = entry * stop_pct / 100.0
         high = max(float(pos.get("high_water_price_sek", entry)), current)
         pos["high_water_price_sek"] = high
-        atr_now = float((s or {}).get("trail_atr_pct") or pos.get("atr_pct") or stop_pct / 2.0)
+        atr_now = float((s or {}).get("trail_atr_pct") or pos.get("trail_atr_pct") or pos.get("atr_pct") or stop_pct / 2.0)
+        pos["trail_atr_pct"] = atr_now
+        pos["last_price_sek"] = current
         stop_price = next_stop_price(entry, stop_pct, float(pos.get("stop_price_sek", entry - r_unit)),
                                      high, atr_now, p)
         pos["stop_price_sek"] = stop_price
@@ -1185,6 +1201,56 @@ def run_cycle() -> dict[str, Any]:
             state["last_error"] = last_error
             save_state()
             raise
+def guard_positions() -> int:
+    """Live stop check between scans: fetch the ticker for each open position,
+    move the stop up (break-even/trailing, same rule as the backtest) and sell
+    at once if the price is at or below the stop. Returns number of sales."""
+    held = list(state.get("positions", {}).keys())
+    if not held:
+        state["last_guard_check"] = utc_now()
+        return 0
+    prices = {sym: _live_price_usd(sym, None) for sym in held}  # network outside the lock
+    fx, _ = get_fx_usd_sek()
+    p = strategy_params()
+    sold = 0
+    with lock:
+        for symbol, price_usd in prices.items():
+            pos = state.get("positions", {}).get(symbol)
+            if not pos or not price_usd:
+                continue
+            current = price_usd * fx
+            entry = float(pos.get("entry_price_sek", current))
+            stop_pct = float(pos.get("stop_pct", p["min_stop_pct"]))
+            high = max(float(pos.get("high_water_price_sek", entry)), current)
+            pos["high_water_price_sek"] = high
+            pos["last_price_sek"] = current
+            atr_now = float(pos.get("trail_atr_pct") or pos.get("atr_pct") or stop_pct / 2.0)
+            stop_price = next_stop_price(entry, stop_pct, float(pos.get("stop_price_sek", entry * (1 - stop_pct / 100))),
+                                         high, atr_now, p)
+            pos["stop_price_sek"] = stop_price
+            if current <= stop_price:
+                reason = "paper_auto_stop_loss" if stop_price < entry else "paper_auto_trailing_stop"
+                ok, _msg = sell_paper(symbol, price_usd, fx, reason)
+                sold += int(ok)
+        state["last_guard_check"] = utc_now()
+        if sold:
+            save_state()
+    return sold
+
+
+def guard_loop() -> None:
+    while not stop_event.is_set():
+        if state.get("auto_enabled"):
+            try:
+                guard_positions()
+            except Exception as exc:
+                log.warning("Stop guard failed: %s", exc)
+        stop_event.wait(GUARD_SECONDS)
+
+
+guard_thread: threading.Thread | None = None
+
+
 def worker_loop() -> None:
     while not stop_event.is_set():
         if state.get("auto_enabled"):
@@ -1201,6 +1267,10 @@ def ensure_worker() -> None:
         stop_event.clear()
         worker_thread = threading.Thread(target=worker_loop, name="paper-trader-worker", daemon=True)
         worker_thread.start()
+    global guard_thread
+    if guard_thread is None or not guard_thread.is_alive():
+        guard_thread = threading.Thread(target=guard_loop, name="stop-guard", daemon=True)
+        guard_thread.start()
 
 
 def portfolio_payload() -> dict[str, Any]:
@@ -1365,7 +1435,9 @@ def _day_index(d: dict[str, Any], t: int) -> int:
     return bisect.bisect_right(d["day_avail"], t) - 1
 
 
-def simulate(prepared: dict[str, dict[str, Any]], start_ts: int, end_ts: int, p: dict[str, Any], start_equity: float = START_BALANCE_SEK, keep_trades: bool = True) -> dict[str, Any]:
+def simulate(prepared: dict[str, dict[str, Any]], start_ts: int, end_ts: int,
+             p: dict[str, Any], start_equity: float = START_BALANCE_SEK,
+             keep_trades: bool = True) -> dict[str, Any]:
     cash = start_equity
     positions: dict[str, dict[str, Any]] = {}
     trades: list[dict[str, Any]] = []
@@ -1518,7 +1590,8 @@ def simulate(prepared: dict[str, dict[str, Any]], start_ts: int, end_ts: int, p:
     return out
 
 
-def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "standard", custom: dict[str, Any] | None = None, label: str = "") -> dict[str, Any]:
+def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "standard",
+                 custom: dict[str, Any] | None = None, label: str = "") -> dict[str, Any]:
     now_hour = int(time.time()) // 3600 * 3600
     end_ts = min(now_hour, int(end_ts) // 3600 * 3600) if end_ts else now_hour
     start_ts = end_ts - days * 86400
@@ -1629,7 +1702,8 @@ _CUSTOM_KEYS = ("pullback_rsi", "max_entry_rsi", "max_extension_atr", "stop_atr_
 
 
 @app.get("/backtest/start")
-def backtest_start(request: Request, days: int = 180, end: str | None = None, set: str = "standard", strategy: str | None = None):
+def backtest_start(request: Request, days: int = 180, end: str | None = None, set: str = "standard",
+                   strategy: str | None = None):
     days = max(30, min(730, int(days)))
     custom: dict[str, Any] = {}
     for key in _CUSTOM_KEYS:
@@ -1866,6 +1940,67 @@ def api_status():
         }
 
 
+def _held_hours(opened_at: Any) -> float:
+    try:
+        ts = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00")).timestamp()
+        return max(0.0, time.time() - ts) / 3600.0
+    except Exception:
+        return 0.0
+
+
+@app.get("/api/overview")
+def api_overview():
+    with lock:
+        signals = list(last_scan.get("signals") or [])
+        prices = last_scan.get("prices_sek") or {}
+        near = []
+        for s in signals:
+            if s.get("signal") == "KÖP" or s.get("symbol") in state.get("positions", {}):
+                continue
+            cond = s.get("conditions") or {}
+            missing = [_CONDITION_LABELS.get(k, k.replace("_", " ")) for k, ok in cond.items() if not ok]
+            near.append({"symbol": s["symbol"], "met": len(cond) - len(missing), "total": len(cond),
+                         "missing": missing, "price_sek": prices.get(s["symbol"]),
+                         "momentum_1h_pct": s.get("momentum_1h_pct"), "volume_ratio": s.get("volume_ratio")})
+        near.sort(key=lambda x: (x["met"] / max(1, x["total"]), x.get("momentum_1h_pct") or 0), reverse=True)
+        positions = []
+        for sym, pos in state.get("positions", {}).items():
+            entry = float(pos.get("entry_price_sek", 0))
+            cur = float(pos.get("last_price_sek") or prices.get(sym) or entry)
+            qty = float(pos.get("quantity", 0))
+            cost = float(pos.get("cost_sek", 0))
+            value = qty * cur
+            stop = float(pos.get("stop_price_sek", 0))
+            positions.append({
+                "symbol": sym, "entry_price_sek": entry, "current_price_sek": cur, "value_sek": round(value, 2),
+                "cost_sek": round(cost, 2), "pnl_sek": round(value - cost, 2),
+                "pnl_pct": round((value / cost - 1) * 100, 2) if cost else 0.0,
+                "stop_price_sek": stop, "stop_distance_pct": round((cur / stop - 1) * 100, 2) if stop else None,
+                "stop_is_profit": stop >= entry if stop else False,
+                "high_water_price_sek": float(pos.get("high_water_price_sek", entry)),
+                "opened_at": pos.get("opened_at"), "held_hours": round(_held_hours(pos.get("opened_at")), 1),
+            })
+        compact = [{"symbol": s["symbol"], "signal": s.get("signal"), "confidence": s.get("confidence"),
+                    "rsi_14": s.get("rsi_14"), "momentum_1h_pct": s.get("momentum_1h_pct"),
+                    "price_sek": prices.get(s["symbol"]), "block_reason": s.get("block_reason"),
+                    "reason": s.get("reason")} for s in signals]
+        return {
+            "version": APP_VERSION, "mode": MODE, "strategy": STRATEGY, "universe": UNIVERSE,
+            "coins": len(get_available_symbols()), "scanned": len(signals),
+            "scan_updated_at": last_scan.get("updated_at"),
+            "last_run": state.get("last_run"), "last_success": state.get("last_success"),
+            "last_error": state.get("last_error") or last_error,
+            "auto_enabled": bool(state.get("auto_enabled")), "risk_halt": bool(state.get("risk_halt")),
+            "worker_alive": bool(worker_thread and worker_thread.is_alive()),
+            "guard_alive": bool(guard_thread and guard_thread.is_alive()),
+            "interval_seconds": INTERVAL_SECONDS, "guard_seconds": GUARD_SECONDS,
+            "last_guard_check": state.get("last_guard_check"),
+            "max_open_positions": MAX_OPEN_POSITIONS,
+            "buy_candidates": sum(s.get("signal") == "KÖP" for s in signals),
+            "near_buy": near[:5], "positions": positions, "signals": compact,
+        }
+
+
 @app.get("/api/auto/status")
 def auto_status():
     result = api_status()
@@ -1900,166 +2035,4 @@ def api_markets(refresh: bool = False):
         "discovery_cache_seconds": MARKET_DISCOVERY_CACHE_SECONDS,
         "symbols": symbols,
         "ranked_markets": _market_cache.get("details", []),
-        "updated_at": datetime.fromtimestamp(float(_market_cache.get("at", 0)), timezone.utc).isoformat()
-            if _market_cache.get("at") else None,
-    }
-
-
-@app.get("/api/market")
-def api_market():
-    try:
-        signals, errors = run_scan()
-        return dashboard_signals(signals, errors)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail={"message": str(exc)})
-
-
-@app.get("/api/scan")
-def api_scan():
-    try:
-        signals, errors = run_scan()
-        return {**dashboard_signals(signals, errors), "signal_count": len(signals),
-                "buy_candidate_count": sum(s["signal"] == "KÖP" for s in signals)}
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail={"message": str(exc)})
-
-
-@app.get("/api/trades")
-def api_trades(limit: int = 100):
-    limit = max(1, min(limit, 500))
-    trades = list(reversed(state.get("trades", [])[-limit:]))
-    return {"mode": MODE, "real_orders_enabled": False, "count": len(trades), "trades": trades}
-
-
-@app.get("/api/history")
-def api_history(limit: int = 500):
-    limit = max(1, min(limit, 1000))
-    history = state.get("equity_history", [])[-limit:]
-    return {"mode": MODE, "real_orders_enabled": False, "count": len(history), "history": history}
-
-
-@app.get("/api/trader-intelligence/status")
-def intelligence_status():
-    return {
-        "enabled": analyze_advanced is not None,
-        "available": analyze_advanced is not None,
-        "message": "Teknisk indikator-ensemble och BTC/ETH-filter; ingen tränad AI-modell påstås.",
-        "model": "adaptive_multitimeframe_cost_aware_paper",
-        "advanced_engine_available": analyze_advanced is not None,
-        "market_context_available": collect_market_signals is not None,
-        "cryptoquant_available": bool(CRYPTOQUANT_API_KEY),
-        "cryptoquant_status_endpoint": "/api/cryptoquant/status",
-        "claude_enabled": False,
-        "decision_engine": "technical_ensemble_plus_btc_eth_regime_plus_cryptoquant_plus_closed_trade_learning",
-        "mode": MODE, "real_orders_enabled": False,
-    }
-
-
-@app.get("/api/trader-intelligence/providers")
-def intelligence_providers():
-    if collect_provider_status is None:
-        return {"mode": MODE, "real_orders_enabled": False, "influences_trades": False,
-                "ready_count": 0, "configured_count": 0, "providers": [],
-                "note": "Provider-diagnostik är inte tillgänglig."}
-    result = collect_provider_status()
-    result["influences_trades"] = False
-    result["mode"] = MODE
-    result["real_orders_enabled"] = False
-    return result
-
-
-@app.get("/api/cryptoquant/status")
-def cryptoquant_status(refresh: bool = False):
-    result = collect_cryptoquant_context(force=refresh)
-    return {**result, "mode": MODE, "real_orders_enabled": False,
-            "cache_seconds": CRYPTOQUANT_CACHE_SECONDS,
-            "api_key_configured": bool(CRYPTOQUANT_API_KEY)}
-
-
-@app.get("/api/news/status")
-def news_status():
-    return {"enabled": False, "available": False, "message": "Nyhetssentiment är inte anslutet.", "mode": MODE}
-
-
-@app.post("/api/paper/start")
-@app.post("/api/auto/start")
-def paper_start():
-    with lock:
-        state["auto_enabled"] = True
-        state["risk_halt"] = False
-        save_state()
-    ensure_worker()
-    return {"ok": True, "running": True, "mode": MODE, "real_orders_enabled": False}
-
-
-@app.post("/api/auto/stop")
-def auto_stop():
-    with lock:
-        state["auto_enabled"] = False
-        save_state()
-    return {"ok": True, "running": False, "mode": MODE, "real_orders_enabled": False}
-
-
-@app.post("/api/auto/run-once")
-def auto_run_once():
-    try:
-        return run_cycle()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=str(exc)[:250])
-
-
-@app.post("/api/paper/order")
-async def paper_order(request: Request):
-    check_admin(request)
-    try:
-        body = await request.json()
-    except Exception:
-        raise HTTPException(status_code=400, detail="Ogiltig JSON.")
-    symbol = str(body.get("symbol", "")).upper().strip()
-    side = str(body.get("side", "")).lower().strip()
-    try:
-        amount = float(body.get("amount_sek", 0))
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="Beloppet måste vara ett tal.")
-    allowed_symbols = set(get_available_symbols())
-    allowed_symbols.update(state.get("positions", {}).keys())
-    if symbol not in allowed_symbols:
-        raise HTTPException(status_code=400, detail="Valutan stöds inte eller är inte en aktiv Coinbase USD-marknad.")
-    if side not in ("buy", "sell"):
-        raise HTTPException(status_code=400, detail="Sidan måste vara buy eller sell.")
-    if not math.isfinite(amount) or amount < 1 or amount > MAX_TRADE_SEK:
-        raise HTTPException(status_code=400, detail=f"Belopp måste vara mellan 1 och {MAX_TRADE_SEK:.0f} SEK.")
-    try:
-        ticker = public_get(f"https://api.exchange.coinbase.com/products/{urllib.parse.quote(symbol + PRODUCT_SUFFIX, safe='-')}/ticker")
-        price_usd = float(ticker["price"])
-        fx, _ = get_fx_usd_sek()
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Marknadsdata saknas: {str(exc)[:150]}")
-    with lock:
-        if side == "buy":
-            if symbol in state.get("positions", {}):
-                raise HTTPException(status_code=409, detail="Det finns redan en position i denna valuta.")
-            ok, message = buy_paper(symbol, amount, price_usd, fx, "paper_manual_entry")
-        else:
-            if symbol not in state.get("positions", {}):
-                raise HTTPException(status_code=400, detail="Det finns ingen position att sälja.")
-            ok, message = sell_paper(symbol, price_usd, fx, "paper_manual_exit")
-        if not ok:
-            raise HTTPException(status_code=400, detail=message)
-        save_state()
-        return {"ok": True, "message": message, "mode": MODE, "real_orders_enabled": False, **portfolio_payload()}
-
-
-@app.get("/api/trades.csv")
-@app.get("/api/export.csv")
-def export_csv(request: Request):
-    check_admin(request)
-    buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["time", "symbol", "side", "price_sek", "quantity", "gross_sek", "fee_sek", "realized_pnl_sek", "reason"])
-    for trade in state.get("trades", []):
-        writer.writerow([trade.get("time"), trade.get("symbol"), trade.get("side"), trade.get("price_sek"),
-                         trade.get("quantity"), trade.get("gross_sek"), trade.get("fee_sek"),
-                         trade.get("realized_pnl_sek"), trade.get("reason")])
-    return Response(content=buf.getvalue(), media_type="text/csv; charset=utf-8",
-                    headers={"Content-Disposition": 'attachment; filename="ai-trader-trades.csv"'})
+        "updated_at": datetime.fromtimestamp(float(_market_cache.get("
