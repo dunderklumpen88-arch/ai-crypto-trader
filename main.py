@@ -42,7 +42,7 @@ except Exception as exc:
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "50.0.0-btc-filter-variants"
+APP_VERSION = "51.0.0-hourly-momentum"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -112,13 +112,17 @@ STABLE_OR_FIAT_SYMBOLS = {
 SYMBOLS = list(BASE_SYMBOLS)
 # Extra liquid Coinbase USD markets with history back to at least 2023.
 WIDE_EXTRA_SYMBOLS = ["LTC", "DOGE", "BCH", "UNI", "ATOM", "AAVE", "XLM", "ETC", "FIL", "ALGO", "NEAR", "SHIB"]
+# UNIVERSE=max: ytterligare likvida Coinbase-mynt (de som inte finns filtreras bort automatiskt).
+MAX_EXTRA_SYMBOLS = ["SUI", "APT", "ARB", "OP", "INJ", "HBAR", "ICP", "GRT", "CRV", "LDO", "IMX",
+                     "FET", "RENDER", "PEPE", "BONK", "WIF", "SEI", "TIA", "ONDO", "MKR"]
 UNIVERSE = os.getenv("UNIVERSE", "core").strip().lower()
-if UNIVERSE not in ("core", "wide"):
+if UNIVERSE not in ("core", "wide", "max"):
     UNIVERSE = "core"
 
 
 def universe_symbols(name: str) -> list[str]:
-    return list(BASE_SYMBOLS) + (list(WIDE_EXTRA_SYMBOLS) if name == "wide" else [])
+    extra = {"wide": WIDE_EXTRA_SYMBOLS, "max": WIDE_EXTRA_SYMBOLS + MAX_EXTRA_SYMBOLS}.get(name, [])
+    return list(dict.fromkeys(list(BASE_SYMBOLS) + list(extra)))
 
 
 # --- Notiser (valfritt) ------------------------------------------------------
@@ -605,6 +609,23 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
         "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
         "use_relative_strength": True,
     },
+    # Snabbare momentum på timgrafen: myntet bryter sitt 24-timmarshögsta på hög
+    # volym i egen upptrend. Inget BTC-filter, så den kan handla även när BTC faller.
+    "momentum": {
+        "breakout_hours": 24, "vol_mult": 2.0, "max_entry_rsi": 78.0,
+        "stop_atr_mult": 2.5, "min_stop_pct": 3.0, "max_stop_pct": 7.0,
+        "breakeven_at_r": 1.0, "trail_start_r": 1.5, "trail_atr_mult": 3.0,
+        "max_hold_hours": 72.0, "time_exit_min_r": 0.5,
+        "use_btc_filter": False, "use_coin_daily_filter": False, "max_cost_share_of_stop": 0.4,
+    },
+    # Samma, men bara mynt vars egen dagsgraf är i upptrend (färre men säkrare affärer).
+    "momentum_daily": {
+        "breakout_hours": 24, "vol_mult": 2.0, "max_entry_rsi": 78.0,
+        "stop_atr_mult": 2.5, "min_stop_pct": 3.0, "max_stop_pct": 7.0,
+        "breakeven_at_r": 1.0, "trail_start_r": 1.5, "trail_atr_mult": 3.0,
+        "max_hold_hours": 72.0, "time_exit_min_r": 0.5,
+        "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
+    },
     # Köp kraftigt översålt på timgrafen, sälj när priset är tillbaka vid snittet.
     "meanrev": {
         "entry_rsi": 25.0, "entry_dev_atr": 2.0,
@@ -683,6 +704,7 @@ def prepare_market(hourly: list[list[float]], daily: list[list[float]]) -> dict[
                j >= 59 and dcl[j] > de50[j] and de50[j] > de50[j - 5]) for j in range(len(daily))]
     return {
         "rows": hourly, "closes": closes, "highs": highs, "lows": lows,
+        "vols": [r[5] for r in hourly],
         "e20": ema(closes, 20), "e50": ema(closes, 50), "rsi": rsi_series(closes),
         "atr": _atr_series(highs, lows, closes),
         "tindex": {int(r[0]): i for i, r in enumerate(hourly)},
@@ -764,6 +786,28 @@ def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
                 "trail_atr_pct": datr_pct, "exit_signal": exit_signal, "exit_reason": "channel_exit",
                 "trend_broken": exit_signal, "atr_pct": datr_pct}
 
+    if s.startswith("momentum"):
+        hb = int(p["breakout_hours"])
+        if i < hb + 2:
+            return None
+        e20, e50 = d["e20"][i], d["e50"][i]
+        vols = d["vols"]
+        avg_vol = sum(vols[i - hb:i]) / hb if hb else 0.0
+        stop_pct = clamp(p["stop_atr_mult"] * atr_pct)
+        conditions = {
+            "btc_daily_uptrend": btc_cond,
+            "coin_daily_uptrend": coin_cond,
+            "hourly_uptrend": bool(e20 > e50 and price > e20),
+            "new_24h_high": price > max(d["highs"][i - hb:i]),
+            "volume_spike": avg_vol > 0 and vols[i] >= p["vol_mult"] * avg_vol,
+            "rsi_not_hot": rv is not None and rv <= p["max_entry_rsi"],
+            "costs_small_vs_risk": cost <= p["max_cost_share_of_stop"] * stop_pct,
+        }
+        trend_broken = bool(price < e50)
+        return {"conditions": conditions, "buy": all(conditions.values()), "stop_pct": stop_pct,
+                "trail_atr_pct": atr_pct, "exit_signal": trend_broken, "exit_reason": "trend_exit",
+                "trend_broken": trend_broken, "atr_pct": atr_pct}
+
     # meanrev
     e20 = d["e20"][i]
     stop_pct = clamp(p["stop_atr_mult"] * atr_pct)
@@ -794,6 +838,8 @@ _CONDITION_LABELS = {
     "oversold_rsi": "inte översålt",
     "stretched_below_mean": "priset är inte tillräckligt långt under snittet",
     "stronger_than_btc": "myntet har inte gått bättre än BTC senaste 30 dagarna",
+    "new_24h_high": "inget nytt 24-timmarshögsta",
+    "volume_spike": "ingen volymökning",
 }
 
 
@@ -832,7 +878,8 @@ def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dic
     btc_ok = bool((btc_regime or {}).get("ok")) if symbol != "BTC" else bool(coin_daily.get("ok"))
     p = strategy_params()
     btc_ret = (btc_regime or {}).get("rs_return") if symbol != "BTC" else daily_return(d, j, int(p["rs_days"]))
-    ev = evaluate(d, i, j, btc_ok, p, new_daily_bar=True, btc_rs_return=btc_ret)
+    fresh_day = bool(daily) and time.time() - (daily[-1][0] + DAILY_CANDLE_SECONDS) < 6 * 3600
+    ev = evaluate(d, i, j, btc_ok, p, new_daily_bar=fresh_day, btc_rs_return=btc_ret)
     if ev is None:
         raise RuntimeError("not_enough_history")
     conditions = ev["conditions"]
@@ -1271,6 +1318,12 @@ VARIANT_SETS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("Eget trendfilter + starkare än BTC", {"strategy": "breakout_slow_rs", "universe": "wide"}),
         ("Inga filter alls", {"strategy": "breakout_slow", "universe": "wide", "use_btc_filter": False}),
     ],
+    "momentum": [
+        ("Breakout 55/20, 20 mynt (nuvarande)", {"strategy": "breakout_slow", "universe": "wide"}),
+        ("Momentum timme, 20 mynt", {"strategy": "momentum", "universe": "wide"}),
+        ("Momentum timme, 40 mynt", {"strategy": "momentum", "universe": "max"}),
+        ("Momentum + egen dagstrend, 40 mynt", {"strategy": "momentum_daily", "universe": "max"}),
+    ],
     "universe": [
         ("Breakout 20/10, 8 mynt", {"strategy": "breakout", "universe": "core"}),
         ("Breakout 20/10, 20 mynt", {"strategy": "breakout", "universe": "wide"}),
@@ -1585,7 +1638,8 @@ def start_backtest(job: dict[str, Any]) -> bool:
 
 _CUSTOM_KEYS = ("pullback_rsi", "max_entry_rsi", "max_extension_atr", "stop_atr_mult", "min_stop_pct",
                 "max_stop_pct", "breakeven_at_r", "trail_start_r", "trail_atr_mult", "max_hold_hours",
-                "fee_rate", "slippage_pct", "entry_days", "exit_days", "entry_rsi", "entry_dev_atr")
+                "fee_rate", "slippage_pct", "entry_days", "exit_days", "entry_rsi", "entry_dev_atr",
+                "breakout_hours", "vol_mult", "max_entry_rsi")
 
 
 @app.get("/backtest/start")
@@ -1618,6 +1672,12 @@ def backtest_research():
 @app.get("/backtest/btcfilter")
 def backtest_btcfilter():
     start_backtest({"mode": "research", "set": "btcfilter"})
+    return Response(status_code=303, headers={"Location": "/backtest"})
+
+
+@app.get("/backtest/momentum")
+def backtest_momentum():
+    start_backtest({"mode": "research", "set": "momentum"})
     return Response(status_code=303, headers={"Location": "/backtest"})
 
 
@@ -1704,7 +1764,8 @@ def backtest_page():
            "<a class='btn' href='/backtest/start?days=365'>Testa 365 dagar</a>"
            "<a class='btn btn2' href='/backtest/research'>Jämför alla strategier 2023–nu</a>"
            "<a class='btn btn2' href='/backtest/universe'>Jämför 8 vs 20 mynt 2023–nu</a>"
-           "<a class='btn btn2' href='/backtest/btcfilter'>Testa utan BTC-filter 2023–nu</a></div>"]
+           "<a class='btn btn2' href='/backtest/btcfilter'>Testa utan BTC-filter 2023–nu</a>"
+           "<a class='btn btn2' href='/backtest/momentum'>Testa momentum (timme) 2023–nu</a></div>"]
     if b["status"] == "running":
         out.append(f"<div class='box'>⏳ Pågår: {_html.escape(str(b['progress']))}<br>"
                    "<span class='muted'>Sidan uppdateras automatiskt. Det kan ta upp till 15 minuter.</span></div>")
@@ -2011,9 +2072,4 @@ def export_csv(request: Request):
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["time", "symbol", "side", "price_sek", "quantity", "gross_sek", "fee_sek", "realized_pnl_sek", "reason"])
-    for trade in state.get("trades", []):
-        writer.writerow([trade.get("time"), trade.get("symbol"), trade.get("side"), trade.get("price_sek"),
-                         trade.get("quantity"), trade.get("gross_sek"), trade.get("fee_sek"),
-                         trade.get("realized_pnl_sek"), trade.get("reason")])
-    return Response(content=buf.getvalue(), media_type="text/csv; charset=utf-8",
-                    headers={"Content-Disposition": 'attachment; filename="ai-trader-trades.csv"'})
+    for trade in
