@@ -42,7 +42,7 @@ except Exception as exc:
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "53.0.0-k4-export"
+APP_VERSION = "54.0.0-storage-guard"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -102,6 +102,15 @@ MIN_24H_QUOTE_VOLUME_USD = max(0.0, float(os.getenv("MIN_24H_QUOTE_VOLUME_USD", 
 # deploy och insomning. Sätt DATABASE_URL (Postgres) för att behålla historiken.
 STATE_FILE = os.getenv("STATE_FILE", "/tmp/ai_trader_paper_state.json")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+# Write the full state to Postgres at most this often (plus immediately after
+# every trade and at shutdown). Keeps a free Neon database well inside its
+# monthly compute allowance, because the database can sleep between writes.
+DB_SAVE_INTERVAL_SECONDS = max(300, int(os.getenv("DB_SAVE_INTERVAL_SECONDS", "1800")))
+_storage: dict[str, Any] = {
+    "db_configured": bool(DATABASE_URL), "loaded_from": None, "load_error": None,
+    "last_db_save_at": None, "last_db_save_ts": 0.0, "last_db_error": None, "last_db_error_at": None,
+    "last_alert_ts": 0.0, "signature": None,
+}
 PRODUCT_SUFFIX = "-USD"
 CANDLE_LIMIT = 300
 BASE_SYMBOLS = [
@@ -308,15 +317,20 @@ def load_state() -> dict[str, Any]:
     if DATABASE_URL:
         try:
             saved = _db_load()
+            _storage["loaded_from"] = "postgres" if saved else "postgres_empty"
             log.info("Paper state loaded from Postgres: %s", "found" if saved else "empty")
         except Exception as exc:
+            _storage["load_error"] = str(exc)[:300]
+            _storage["last_db_error"] = str(exc)[:300]
+            _storage["last_db_error_at"] = datetime.now(timezone.utc).isoformat()
             log.warning("Could not load paper state from Postgres: %s", exc)
     if saved is None:
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
+            _storage["loaded_from"] = _storage["loaded_from"] or "file"
         except FileNotFoundError:
-            pass
+            _storage["loaded_from"] = _storage["loaded_from"] or "new_empty_state"
         except Exception as exc:
             log.warning("Could not load paper state: %s", exc)
     if isinstance(saved, dict):
@@ -332,13 +346,34 @@ def load_state() -> dict[str, Any]:
 state = load_state()
 
 
-def save_state() -> None:
+def _state_signature() -> tuple:
+    return (len(state.get("trades", [])), tuple(sorted(state.get("positions", {}))),
+            round(float(state.get("cash_sek", 0)), 2), bool(state.get("auto_enabled")),
+            bool(state.get("risk_halt")))
+
+
+def save_state(force: bool = False) -> None:
     payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
     if DATABASE_URL:
-        try:
-            _db_save(payload)
-        except Exception as exc:
-            log.warning("Could not save paper state to Postgres: %s", exc)
+        sig = _state_signature()
+        due = time.time() - float(_storage["last_db_save_ts"]) >= DB_SAVE_INTERVAL_SECONDS
+        if force or due or sig != _storage["signature"]:
+            try:
+                _db_save(payload)
+                _storage.update({"last_db_save_ts": time.time(), "signature": sig,
+                                 "last_db_save_at": datetime.now(timezone.utc).isoformat(), "last_db_error": None})
+            except Exception as exc:
+                _storage.update({"last_db_error": str(exc)[:300],
+                                 "last_db_error_at": datetime.now(timezone.utc).isoformat()})
+                log.warning("Could not save paper state to Postgres: %s", exc)
+                if time.time() - float(_storage["last_alert_ts"]) >= 6 * 3600:
+                    _storage["last_alert_ts"] = time.time()
+                    try:
+                        notify("Databasen fungerar inte",
+                               "Boten kan inte spara i databasen. Historik och skatteunderlag försvinner vid "
+                               f"nästa omstart. Fel: {str(exc)[:150]}", "warning")
+                    except Exception:
+                        pass
     try:
         directory = os.path.dirname(STATE_FILE)
         if directory:
@@ -1887,6 +1922,47 @@ def root_head():
 
 
 @app.get("/health")
+def storage_report(test_db: bool = False) -> dict[str, Any]:
+    report = {k: v for k, v in _storage.items() if k not in ("signature", "last_alert_ts", "last_db_save_ts")}
+    report["db_save_interval_seconds"] = DB_SAVE_INTERVAL_SECONDS
+    report["trades_in_memory"] = len(state.get("trades", []))
+    report["history_points"] = len(state.get("equity_history", []))
+    if not DATABASE_URL:
+        report["ok"] = False
+        report["problem"] = "DATABASE_URL saknas: allt raderas vid omstart."
+        return report
+    if test_db:
+        try:
+            with _db_connect() as conn:
+                conn.execute("CREATE TABLE IF NOT EXISTS bot_state (id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT now())")
+                row = conn.execute("SELECT updated_at, length(data) FROM bot_state WHERE id = 1").fetchone()
+            report["db_reachable"] = True
+            report["db_row_updated_at"] = row[0].isoformat() if row and row[0] else None
+            report["db_row_bytes"] = int(row[1]) if row and row[1] else 0
+        except Exception as exc:
+            report["db_reachable"] = False
+            report["db_test_error"] = str(exc)[:300]
+    report["ok"] = bool(report.get("db_reachable", True)) and not report.get("last_db_error")
+    if not report["ok"]:
+        report["problem"] = "Databasen svarar inte: historik och skatteunderlag sparas inte mellan omstarter."
+    return report
+
+
+@app.get("/api/storage")
+def api_storage():
+    return storage_report(test_db=True)
+
+
+@app.on_event("shutdown")
+def _save_on_shutdown():
+    try:
+        with lock:
+            save_state(force=True)
+        log.info("State saved at shutdown")
+    except Exception as exc:
+        log.warning("Could not save state at shutdown: %s", exc)
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok", "version": APP_VERSION, "mode": MODE, "real_orders_enabled": False}
@@ -1916,6 +1992,7 @@ def api_status():
                 "max_total_loss_sek": MAX_TOTAL_LOSS_SEK, "max_position_sek": MAX_POSITION_SEK,
                 "max_scan_markets": MAX_SCAN_MARKETS, "min_24h_quote_volume_usd": MIN_24H_QUOTE_VOLUME_USD,
                 "persistent_storage": "postgres" if DATABASE_URL else "ephemeral_file",
+                "storage": storage_report(test_db=False),
                 "available_strategies": list(STRATEGY_PRESETS),
                 "universe": UNIVERSE, "universe_symbols": universe_symbols(UNIVERSE),
                 "notifications": notifications_configured(),
