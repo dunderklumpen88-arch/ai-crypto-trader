@@ -166,7 +166,7 @@ main{flex:1;min-height:0;width:100%;display:flex;flex-direction:column}
 <div class="head">
 <div>
 <h1>AI Crypto Trader</h1>
-<p class="muted">Smart analysis · portfolio intelligence · paper trading</p>
+<p class="muted">Trendföljande bot · Turtle-regler · handlar med låtsaspengar</p>
 </div>
 <span class="statuspill"><span class="dot"></span>PAPER ONLY — INGA RIKTIGA ORDER</span>
 </div>
@@ -201,7 +201,7 @@ main{flex:1;min-height:0;width:100%;display:flex;flex-direction:column}
 <div class="colG">
 <div class="panel">
 <div class="panelhead">
-<div><h2>Portföljens utveckling</h2><div class="sub">Historiska snapshots från paper trading</div></div>
+<div><h2>Portföljens utveckling</h2><div class="sub">Portföljens värde över tid</div></div>
 <select id="historyRange" style="width:auto" onchange="renderEquityChart()">
 <option value="24">Senaste 24 punkter</option>
 <option value="100">Senaste 100 punkter</option>
@@ -451,7 +451,8 @@ tooltip:{callbacks:{label:c=>' '+sek(c.parsed.y)}}
 },
 scales:{
 x:{ticks:{color:'#9cabc4',maxTicksLimit:6},grid:{color:'rgba(130,150,180,.08)'}},
-y:{ticks:{color:'#9cabc4',callback:v=>Number(v).toLocaleString('sv-SE')+' kr'},grid:{color:'rgba(130,150,180,.1)'}}
+y:{suggestedMin:(values.length?Math.min(...values,values[0]*0.98):undefined),suggestedMax:(values.length?Math.max(...values,values[0]*1.02):undefined),
+ticks:{color:'#9cabc4',callback:v=>Number(v).toLocaleString('sv-SE',{maximumFractionDigits:0})+' kr'},grid:{color:'rgba(130,150,180,.1)'}}
 }
 }
 });
@@ -485,23 +486,28 @@ return '<div class="poscard"><div class="poshead"><span class="coin">'+esc(p.sym
 '<div class="posgrid"><div><div class="label">Köpt för</div>'+sek(p.cost_sek)+'</div><div><div class="label">Värde nu</div>'+sek(p.value_sek)+'</div><div><div class="label">Ägd i</div>'+h+'</div>'+
 '<div><div class="label">Köppris</div>'+price(p.entry_price_sek)+'</div><div><div class="label">Pris nu</div>'+price(p.current_price_sek)+'</div>'+
 '<div><div class="label">'+(p.stop_is_profit?'Stopp (låser vinst)':'Stopp-loss')+'</div><span class="'+(p.stop_is_profit?'positive':'warning')+'">'+price(p.stop_price_sek)+'</span></div></div>'+
-'<div class="sigmeta" style="margin-top:7px">Säljs automatiskt om priset faller '+(p.stop_distance_pct!=null?p.stop_distance_pct.toLocaleString('sv-SE',{maximumFractionDigits:1})+' %':'—')+' till</div></div>';
+'<div class="sigmeta" style="margin-top:7px">Stoppen ligger '+(p.stop_distance_pct!=null?p.stop_distance_pct.toLocaleString('sv-SE',{maximumFractionDigits:1})+' %':'—')+' under nuvarande pris'+(p.stop_is_profit?' och låser in vinst':'')+'</div></div>';
 }).join('')||'<div class="empty">Inga öppna innehav. Boten köper när ett mynt uppfyller alla villkor.</div>';
 }
 
 function renderNearBuy(o){
 const n=o.near_buy||[];
-$('nearBuy').innerHTML=(o.buy_candidates?'<div class="note" style="margin:0 0 8px">'+o.buy_candidates+' mynt har köpsignal just nu.</div>':'')+
+const buyNow=(o.signals||[]).filter(s=>s.signal==='KÖP').map(s=>s.symbol);
+$('nearBuy').innerHTML=(buyNow.length?'<div class="note" style="margin:0 0 8px"><b>Köpsignal nu: '+esc(buyNow.join(', '))+'</b><br>Boten köper vid nästa skanning om det finns plats ('+esc(o.max_open_positions)+' affärer samtidigt).</div>':'')+
 n.map(x=>'<div class="near"><div class="coin">'+esc(x.symbol)+'</div><div><b>'+x.met+' av '+x.total+'</b> villkor<div class="bar"><span style="width:'+Math.round(x.met/Math.max(1,x.total)*100)+'%"></span></div><div class="sigmeta" style="margin-top:5px">Saknas: '+esc((x.missing||[]).join(', ')||'—')+'</div></div><div class="price">'+price(x.price_sek)+'<div class="sigmeta">'+pct(x.momentum_1h_pct)+' 1 h</div></div></div>').join('')||
 '<div class="empty">Väntar på första skanningen…</div>';
 }
 
+let showAllSignals=false;
+function toggleAllSignals(){showAllSignals=!showAllSignals;refreshOverview();}
 function renderSignals(arr){
 const rank={'KÖP':0,'SÄLJ':1,'AVVAKTA':2};
 arr=arr.slice().sort((a,b)=>(rank[a.signal]??3)-(rank[b.signal]??3)||Number(b.confidence||0)-Number(a.confidence||0));
-$('signals').innerHTML=arr.map(s=>
-'<div class="signal"><div class="coin">'+esc(s.symbol)+'</div><div><span class="badge '+(s.signal==='KÖP'?'buy':s.signal==='SÄLJ'?'sell':'wait')+'">'+esc(s.signal)+'</span><div class="sigmeta" style="margin-top:5px">'+esc(s.confidence)+'% av villkoren · RSI '+esc(s.rsi_14??'—')+'</div><div class="sigmeta">'+esc((s.block_reason||s.reason||'').slice(0,150))+'</div></div><div class="price">'+price(s.price_sek)+'<div class="sigmeta">'+pct(s.momentum_1h_pct)+'</div></div></div>'
-).join('')||'<div class="status">Inga signaler ännu.</div>';
+const total=arr.length;
+const shown=showAllSignals?arr:arr.slice(0,10);
+$('signals').innerHTML=shown.map(s=>
+'<div class="signal"><div class="coin">'+esc(s.symbol)+'</div><div><span class="badge '+(s.signal==='KÖP'?'buy':s.signal==='SÄLJ'?'sell':'wait')+'">'+esc(s.signal)+'</span><div class="sigmeta" style="margin-top:5px">'+esc(s.confidence)+'% av villkoren</div><div class="sigmeta">'+esc(s.block_reason?('Saknas: '+s.block_reason):(s.reason||'')).slice(0,150)+'</div></div><div class="price">'+price(s.price_sek)+'<div class="sigmeta">'+pct(s.momentum_1h_pct)+' 1 h</div></div></div>'
+).join('')+(total>10?'<div style="text-align:center;margin-top:12px"><button class="secondary" onclick="toggleAllSignals()">'+(showAllSignals?'Visa färre':'Visa alla '+total+' mynt')+'</button></div>':'')||'<div class="status">Inga signaler ännu.</div>';
 $('buyCandidates').textContent=arr.filter(s=>s.signal==='KÖP').length;
 $('scanned').textContent=arr.length;
 }
