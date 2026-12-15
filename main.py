@@ -42,7 +42,7 @@ except Exception as exc:
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "54.0.0-storage-guard"
+APP_VERSION = "54.1.0-storage-handover"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -152,6 +152,13 @@ app = FastAPI(title="AI Crypto Trader", version=APP_VERSION)
 lock = threading.RLock()
 worker_thread: threading.Thread | None = None
 stop_event = threading.Event()
+# Render starts the new instance before it stops the old one, and the old one
+# saves its state when it shuts down ~1-3 minutes later. The new instance
+# therefore waits (no trading, no database writes) until that final save has
+# landed, reloads it, and only then takes over. Max wait if no old instance.
+HANDOVER_MAX_WAIT_SECONDS = max(0, int(os.getenv("HANDOVER_MAX_WAIT_SECONDS", "240")))
+handover_done = threading.Event()
+_handover: dict[str, Any] = {"state": "waiting", "waited_seconds": 0, "reloaded": False, "started_at": None}
 last_scan: dict[str, Any] = {"signals": [], "updated_at": None, "errors": []}
 last_error: str | None = None
 _fx_cache: dict[str, Any] = {"rate": None, "at": 0.0}
@@ -354,7 +361,7 @@ def _state_signature() -> tuple:
 
 def save_state(force: bool = False) -> None:
     payload = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
-    if DATABASE_URL:
+    if DATABASE_URL and handover_done.is_set():
         sig = _state_signature()
         due = time.time() - float(_storage["last_db_save_ts"]) >= DB_SAVE_INTERVAL_SECONDS
         if force or due or sig != _storage["signature"]:
@@ -1163,6 +1170,8 @@ def manage_open_positions(signals: list[dict[str, Any]], fx: float) -> None:
 
 
 def run_cycle() -> dict[str, Any]:
+    if not handover_done.is_set():
+        raise RuntimeError("Boten startar och väntar på att den förra instansen ska spara klart. Försök igen om några minuter.")
     global last_error
     with lock:
         state["last_run"] = utc_now()
@@ -1261,6 +1270,7 @@ def guard_positions() -> int:
 
 
 def guard_loop() -> None:
+    handover_done.wait()
     while not stop_event.is_set():
         if state.get("auto_enabled"):
             try:
@@ -1273,7 +1283,56 @@ def guard_loop() -> None:
 guard_thread: threading.Thread | None = None
 
 
+def _db_row_updated_at() -> datetime | None:
+    with _db_connect() as conn:
+        row = conn.execute("SELECT updated_at FROM bot_state WHERE id = 1").fetchone()
+    return row[0] if row and row[0] else None
+
+
+def await_handover() -> None:
+    """Wait for a previous instance's shutdown save, then reload it."""
+    if handover_done.is_set():
+        return
+    started = datetime.now(timezone.utc)
+    _handover["started_at"] = started.isoformat()
+    if not DATABASE_URL or HANDOVER_MAX_WAIT_SECONDS == 0:
+        _handover["state"] = "skipped"
+        handover_done.set()
+        return
+    deadline = time.time() + HANDOVER_MAX_WAIT_SECONDS
+    t0 = time.time()
+    while not stop_event.is_set():
+        last_try = time.time() >= deadline
+        try:
+            ts = _db_row_updated_at()
+            if ts is not None and ts > started:
+                fresh = load_state()
+                with lock:
+                    keep_auto = state.get("auto_enabled")
+                    state.clear()
+                    state.update(fresh)
+                    state["auto_enabled"] = bool(keep_auto) and not state.get("risk_halt")
+                _handover["reloaded"] = True
+                log.info("Handover: reloaded state saved by the previous instance")
+                break
+        except Exception as exc:
+            log.warning("Handover check failed: %s", exc)
+        if last_try:
+            break
+        stop_event.wait(max(0.5, min(15.0, deadline - time.time())))
+    _handover["waited_seconds"] = int(time.time() - t0)
+    _handover["state"] = "done"
+    handover_done.set()
+    log.info("Handover complete after %ss (reloaded=%s)", _handover["waited_seconds"], _handover["reloaded"])
+    try:
+        with lock:
+            save_state(force=True)
+    except Exception as exc:
+        log.warning("Save after handover failed: %s", exc)
+
+
 def worker_loop() -> None:
+    await_handover()
     while not stop_event.is_set():
         if state.get("auto_enabled"):
             try:
@@ -1925,6 +1984,7 @@ def root_head():
 def storage_report(test_db: bool = False) -> dict[str, Any]:
     report = {k: v for k, v in _storage.items() if k not in ("signature", "last_alert_ts", "last_db_save_ts")}
     report["db_save_interval_seconds"] = DB_SAVE_INTERVAL_SECONDS
+    report["handover"] = dict(_handover)
     report["trades_in_memory"] = len(state.get("trades", []))
     report["history_points"] = len(state.get("equity_history", []))
     if not DATABASE_URL:
@@ -1955,6 +2015,10 @@ def api_storage():
 
 @app.on_event("shutdown")
 def _save_on_shutdown():
+    stop_event.set()
+    if not handover_done.is_set():
+        log.info("Shutdown before handover finished: not saving (previous state stays authoritative)")
+        return
     try:
         with lock:
             save_state(force=True)
