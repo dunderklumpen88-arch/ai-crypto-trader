@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "55.0.0-turtle-clean"
+APP_VERSION = "56.0.0-turtle-speeds"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -487,6 +487,22 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
     "breakout_slow_own": {
         "entry_days": 55, "exit_days": 20,
         "stop_atr_mult": 2.0, "min_stop_pct": 5.0, "max_stop_pct": 20.0,
+        "breakeven_at_r": 1.0, "trail_start_r": 1.0, "trail_atr_mult": 3.0,
+        "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
+        "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
+    },
+    # Snabbare: nytt 20-dagars högsta (Turtle System 1), sälj under 10-dagars lägsta, eget trendfilter.
+    "breakout_fast_own": {
+        "entry_days": 20, "exit_days": 10,
+        "stop_atr_mult": 2.0, "min_stop_pct": 5.0, "max_stop_pct": 20.0,
+        "breakeven_at_r": 1.0, "trail_start_r": 1.0, "trail_atr_mult": 3.0,
+        "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
+        "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
+    },
+    # Snabbast: nytt 10-dagars högsta, sälj under 5-dagars lägsta, eget trendfilter.
+    "breakout_quick_own": {
+        "entry_days": 10, "exit_days": 5,
+        "stop_atr_mult": 2.0, "min_stop_pct": 4.0, "max_stop_pct": 15.0,
         "breakeven_at_r": 1.0, "trail_start_r": 1.0, "trail_atr_mult": 3.0,
         "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
         "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
@@ -1206,6 +1222,11 @@ VARIANT_SETS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("Turtle 55/20 + BTC-filter", {"strategy": "breakout_slow"}),
         ("Turtle 20/10 + BTC-filter", {"strategy": "breakout"}),
     ],
+    "speed": [
+        ("55/20 (nuvarande)", {"strategy": "breakout_slow_own"}),
+        ("20/10 snabbare", {"strategy": "breakout_fast_own"}),
+        ("10/5 snabbast", {"strategy": "breakout_quick_own"}),
+    ],
     "universe": [
         ("55/20 eget filter, 8 mynt", {"strategy": "breakout_slow_own", "universe": "core"}),
         ("55/20 eget filter, 20 mynt", {"strategy": "breakout_slow_own", "universe": "wide"}),
@@ -1544,6 +1565,12 @@ def backtest_research():
     return Response(status_code=303, headers={"Location": "/backtest"})
 
 
+@app.get("/backtest/speed")
+def backtest_speed():
+    start_backtest({"mode": "research", "set": "speed"})
+    return Response(status_code=303, headers={"Location": "/backtest"})
+
+
 @app.get("/backtest/universe")
 def backtest_universe():
     start_backtest({"mode": "research", "set": "universe"})
@@ -1626,7 +1653,8 @@ def backtest_page():
            "<a class='btn' href='/backtest/start?days=180'>Testa 180 dagar</a>"
            "<a class='btn' href='/backtest/start?days=365'>Testa 365 dagar</a>"
            "<a class='btn btn2' href='/backtest/research'>Jämför Turtle-varianterna 2023–nu</a>"
-           "<a class='btn btn2' href='/backtest/universe'>Jämför 8, 20 och 40 mynt 2023–nu</a></div>"]
+           "<a class='btn btn2' href='/backtest/universe'>Jämför 8, 20 och 40 mynt 2023–nu</a>"
+           "<a class='btn btn2' href='/backtest/speed'>Jämför 55, 20 och 10 dagar 2023–nu</a></div>"]
     if b["status"] == "running":
         out.append(f"<div class='box'>⏳ Pågår: {_html.escape(str(b['progress']))}<br>"
                    "<span class='muted'>Sidan uppdateras automatiskt. Det kan ta upp till 15 minuter.</span></div>")
