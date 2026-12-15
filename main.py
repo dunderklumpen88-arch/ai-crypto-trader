@@ -19,30 +19,9 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, Response
 
-# Optional analytical modules. These modules must never place orders.
-try:
-    from worker import analyze_advanced
-except Exception as exc:
-    analyze_advanced = None
-    logging.getLogger("ai-trader").warning("Advanced analysis unavailable: %s", exc)
-
-try:
-    from trader_intelligence import collect_market_signals, market_filter_for_symbol, collect_provider_status
-except Exception as exc:
-    collect_market_signals = None
-    market_filter_for_symbol = None
-    collect_provider_status = None
-    logging.getLogger("ai-trader").warning("Trader Intelligence unavailable: %s", exc)
-
-try:
-    from market_agents import collect_sentiment, macro_status, quantitative_signal, sentiment_adjustment, walk_forward_diagnostics
-except Exception as exc:
-    collect_sentiment = macro_status = quantitative_signal = sentiment_adjustment = walk_forward_diagnostics = None
-    logging.getLogger("ai-trader").warning("Market agents unavailable: %s", exc)
-
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "54.1.0-storage-handover"
+APP_VERSION = "55.0.0-turtle-clean"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -162,120 +141,6 @@ _handover: dict[str, Any] = {"state": "waiting", "waited_seconds": 0, "reloaded"
 last_scan: dict[str, Any] = {"signals": [], "updated_at": None, "errors": []}
 last_error: str | None = None
 _fx_cache: dict[str, Any] = {"rate": None, "at": 0.0}
-
-# CryptoQuant market intelligence (read-only). Cached for one hour to keep
-# API credit usage modest. Missing/invalid keys never stop the trading bot.
-CRYPTOQUANT_API_KEY = os.getenv("CRYPTOQUANT_API_KEY", "").strip()
-CRYPTOQUANT_CACHE_SECONDS = max(900, int(os.getenv("CRYPTOQUANT_CACHE_SECONDS", "3600")))
-_cryptoquant_cache: dict[str, Any] = {"at": 0.0, "data": None}
-_cryptoquant_lock = threading.Lock()
-
-def _cq_get_metric(metric: str) -> dict[str, Any]:
-    if not CRYPTOQUANT_API_KEY:
-        raise RuntimeError("CRYPTOQUANT_API_KEY saknas")
-    query = urllib.parse.urlencode({"exchange": "all_exchange", "window": "day", "limit": 2})
-    url = f"https://api.cryptoquant.com/v1/btc/market-data/{metric}?{query}"
-    req = urllib.request.Request(url, headers={
-        "Authorization": f"Bearer {CRYPTOQUANT_API_KEY}",
-        "User-Agent": "AI-Crypto-Trader-Paper/38.0",
-        "Accept": "application/json",
-    })
-    with urllib.request.urlopen(req, timeout=10) as response:
-        payload = json.loads(response.read().decode("utf-8"))
-    status = payload.get("status", {}) if isinstance(payload, dict) else {}
-    if status and int(status.get("code", 200)) != 200:
-        raise RuntimeError(str(status.get("message", "CryptoQuant API-fel"))[:160])
-    rows = payload.get("result", {}).get("data", []) if isinstance(payload, dict) else []
-    if not isinstance(rows, list) or not rows:
-        raise RuntimeError(f"CryptoQuant saknar data för {metric}")
-    return {"latest": rows[0], "previous": rows[1] if len(rows) > 1 else None}
-
-def _cq_number(row: Any, keys: tuple[str, ...]) -> float | None:
-    if not isinstance(row, dict):
-        return None
-    for key in keys:
-        value = row.get(key)
-        try:
-            number = float(value)
-            if math.isfinite(number):
-                return number
-        except (TypeError, ValueError):
-            continue
-    return None
-
-def collect_cryptoquant_context(force: bool = False) -> dict[str, Any]:
-    """Fetch BTC derivatives metrics once per cache window; never places orders."""
-    now = time.time()
-    cached = _cryptoquant_cache.get("data")
-    if not force and cached is not None and now - float(_cryptoquant_cache.get("at", 0)) < CRYPTOQUANT_CACHE_SECONDS:
-        return cached
-    if not CRYPTOQUANT_API_KEY:
-        return {"enabled": False, "available": False, "status": "not_configured",
-                "message": "Lägg till CRYPTOQUANT_API_KEY som Render Secret för att aktivera CryptoQuant.",
-                "score_adjustment": 0, "metrics": {}}
-
-    with _cryptoquant_lock:
-        # Re-check after acquiring lock; concurrent scans should share one fetch.
-        cached = _cryptoquant_cache.get("data")
-        if not force and cached is not None and time.time() - float(_cryptoquant_cache.get("at", 0)) < CRYPTOQUANT_CACHE_SECONDS:
-            return cached
-        metrics: dict[str, Any] = {}
-        errors: list[str] = []
-        for metric in ("open-interest", "funding-rates", "taker-buy-sell-stats", "liquidations"):
-            try:
-                metrics[metric] = _cq_get_metric(metric)
-            except Exception as exc:
-                errors.append(f"{metric}: {str(exc)[:120]}")
-        if not metrics:
-            result = {"enabled": True, "available": False, "status": "error",
-                      "message": "; ".join(errors)[:300] or "Ingen CryptoQuant-data",
-                      "score_adjustment": 0, "metrics": {}}
-        else:
-            oi = metrics.get("open-interest", {})
-            oi_now = _cq_number(oi.get("latest"), ("open_interest",))
-            oi_prev = _cq_number(oi.get("previous"), ("open_interest",))
-            oi_change = ((oi_now / oi_prev) - 1.0) * 100.0 if oi_now is not None and oi_prev not in (None, 0) else None
-            funding = metrics.get("funding-rates", {})
-            funding_now = _cq_number(funding.get("latest"), ("funding_rates",))
-            taker = metrics.get("taker-buy-sell-stats", {})
-            taker_ratio = _cq_number(taker.get("latest"), ("taker_buy_sell_ratio",))
-            if taker_ratio is None:
-                buy_ratio = _cq_number(taker.get("latest"), ("taker_buy_ratio",))
-                taker_ratio = (buy_ratio / (1.0 - buy_ratio)) if buy_ratio is not None and 0 < buy_ratio < 1 else None
-
-            adjustment = 0
-            reasons: list[str] = []
-            # Extreme positive funding can indicate crowded longs; negative funding
-            # is only a small contrarian tailwind, never a standalone buy signal.
-            if funding_now is not None and funding_now >= 0.05:
-                adjustment -= 2; reasons.append("CryptoQuant: hög positiv funding – trång long-positionering")
-            elif funding_now is not None and funding_now <= -0.05:
-                adjustment += 1; reasons.append("CryptoQuant: negativ funding – möjlig short-tyngd")
-            if taker_ratio is not None and taker_ratio >= 1.05:
-                adjustment += 2; reasons.append("CryptoQuant: taker-köpare dominerar")
-            elif taker_ratio is not None and taker_ratio <= 0.95:
-                adjustment -= 2; reasons.append("CryptoQuant: taker-säljare dominerar")
-            if oi_change is not None and oi_change >= 3.0 and taker_ratio is not None:
-                if taker_ratio >= 1.05:
-                    adjustment += 1; reasons.append("CryptoQuant: stigande open interest med köptryck")
-                elif taker_ratio <= 0.95:
-                    adjustment -= 1; reasons.append("CryptoQuant: stigande open interest med säljtryck")
-            adjustment = max(-3, min(3, adjustment))
-            result = {
-                "enabled": True, "available": True, "status": "partial" if errors else "ok",
-                "message": "BTC-derivatdata från CryptoQuant" if not errors else "Vissa CryptoQuant-mått kunde inte hämtas: " + "; ".join(errors)[:220],
-                "updated_at": utc_now(), "score_adjustment": adjustment, "reasons": reasons,
-                "metrics": {
-                    "btc_open_interest": oi_now, "btc_open_interest_change_pct": round(oi_change, 3) if oi_change is not None else None,
-                    "btc_funding_rate": funding_now, "btc_taker_buy_sell_ratio": taker_ratio,
-                    "liquidations_latest": metrics.get("liquidations", {}).get("latest"),
-                },
-                "data_points": {name: value.get("latest", {}) for name, value in metrics.items()},
-                "errors": errors,
-            }
-        _cryptoquant_cache.update({"at": time.time(), "data": result})
-        return result
-
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -598,22 +463,9 @@ def atr_abs(highs: list[float], lows: list[float], closes: list[float], period: 
 
 
 STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
-    # Köp rekyler i en upptrend (1h), dagsfilter på BTC och myntet.
-    "pullback": {
-        "pullback_rsi": 42.0, "max_entry_rsi": 65.0, "max_extension_atr": 0.75,
-        "stop_atr_mult": 2.0, "min_stop_pct": 3.0, "max_stop_pct": 8.0,
-        "breakeven_at_r": 1.0, "trail_start_r": 1.5, "trail_atr_mult": 3.0,
-        "max_hold_hours": 120.0, "time_exit_min_r": 0.5, "use_trend_exit": True,
-        "use_btc_filter": True, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
-    },
-    # Samma ingång men vinster får löpa: säljer bara via stopp/trailing/tid.
-    "pullback_hold": {
-        "pullback_rsi": 42.0, "max_entry_rsi": 65.0, "max_extension_atr": 0.75,
-        "stop_atr_mult": 2.0, "min_stop_pct": 3.0, "max_stop_pct": 8.0,
-        "breakeven_at_r": 1.0, "trail_start_r": 1.5, "trail_atr_mult": 3.0,
-        "max_hold_hours": 240.0, "time_exit_min_r": 0.5, "use_trend_exit": False,
-        "use_btc_filter": True, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
-    },
+    # Turtle Trading (Richard Dennis): köp nytt N-dagars högsta, sälj under M-dagars lägsta,
+    # stopp 2 x ATR. Förlorande strategier (pullback, momentum, mean reversion) är borttagna
+    # efter backtest 2023-2026.
     # Klassisk trendföljning på dagsgraf: köp nytt N-dagars högsta, sälj under M-dagars lägsta.
     "breakout": {
         "entry_days": 20, "exit_days": 10,
@@ -639,44 +491,11 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
         "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
         "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
     },
-    # Eget trendfilter + myntet måste ha gått bättre än BTC senaste 30 dagarna.
-    "breakout_slow_rs": {
-        "entry_days": 55, "exit_days": 20,
-        "stop_atr_mult": 2.0, "min_stop_pct": 5.0, "max_stop_pct": 20.0,
-        "breakeven_at_r": 1.0, "trail_start_r": 1.0, "trail_atr_mult": 3.0,
-        "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
-        "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
-        "use_relative_strength": True,
-    },
-    # Snabbare momentum på timgrafen: myntet bryter sitt 24-timmarshögsta på hög
-    # volym i egen upptrend. Inget BTC-filter, så den kan handla även när BTC faller.
-    "momentum": {
-        "breakout_hours": 24, "vol_mult": 2.0, "max_entry_rsi": 78.0,
-        "stop_atr_mult": 2.5, "min_stop_pct": 3.0, "max_stop_pct": 7.0,
-        "breakeven_at_r": 1.0, "trail_start_r": 1.5, "trail_atr_mult": 3.0,
-        "max_hold_hours": 72.0, "time_exit_min_r": 0.5,
-        "use_btc_filter": False, "use_coin_daily_filter": False, "max_cost_share_of_stop": 0.4,
-    },
-    # Samma, men bara mynt vars egen dagsgraf är i upptrend (färre men säkrare affärer).
-    "momentum_daily": {
-        "breakout_hours": 24, "vol_mult": 2.0, "max_entry_rsi": 78.0,
-        "stop_atr_mult": 2.5, "min_stop_pct": 3.0, "max_stop_pct": 7.0,
-        "breakeven_at_r": 1.0, "trail_start_r": 1.5, "trail_atr_mult": 3.0,
-        "max_hold_hours": 72.0, "time_exit_min_r": 0.5,
-        "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
-    },
-    # Köp kraftigt översålt på timgrafen, sälj när priset är tillbaka vid snittet.
-    "meanrev": {
-        "entry_rsi": 25.0, "entry_dev_atr": 2.0,
-        "stop_atr_mult": 2.0, "min_stop_pct": 2.5, "max_stop_pct": 6.0,
-        "breakeven_at_r": 99.0, "trail_start_r": 99.0, "trail_atr_mult": 3.0,
-        "max_hold_hours": 48.0, "time_exit_min_r": 99.0,
-        "use_btc_filter": False, "use_coin_daily_filter": False, "max_cost_share_of_stop": 0.6,
-    },
 }
-STRATEGY = os.getenv("STRATEGY", "pullback").strip().lower()
+DEFAULT_STRATEGY = "breakout_slow_own"
+STRATEGY = os.getenv("STRATEGY", DEFAULT_STRATEGY).strip().lower()
 if STRATEGY not in STRATEGY_PRESETS:
-    STRATEGY = "pullback"
+    STRATEGY = DEFAULT_STRATEGY
 
 
 def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -684,7 +503,7 @@ def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
     overrides = dict(overrides or {})
     name = str(overrides.pop("strategy", STRATEGY)).lower()
     if name not in STRATEGY_PRESETS:
-        name = "pullback"
+        name = DEFAULT_STRATEGY
     p: dict[str, Any] = {
         "strategy": name,
         "fee_rate": FEE_RATE, "slippage_pct": ESTIMATED_SPREAD_SLIPPAGE_PCT,
@@ -769,36 +588,12 @@ def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
     """Entry conditions + exit signal for hourly bar i and last closed day j."""
     if i < 60 or j < 0:
         return None
-    price = d["closes"][i]
-    atr_pct = d["atr"][i] / price * 100 if price else 0.0
-    rv = d["rsi"][i]
     cost = p["round_trip_cost_pct"]
     coin_ok = bool(d["day_ok"][j][1])
     btc_cond = bool(btc_ok) or not p["use_btc_filter"]
     coin_cond = coin_ok or not p["use_coin_daily_filter"]
     clamp = lambda x: max(p["min_stop_pct"], min(p["max_stop_pct"], x))
     s = p["strategy"]
-
-    if s in ("pullback", "pullback_hold"):
-        recent = [x for x in d["rsi"][i - 8:i] if x is not None]
-        recent_min = min(recent) if recent else 50.0
-        e20, e50 = d["e20"][i], d["e50"][i]
-        stop_pct = clamp(p["stop_atr_mult"] * atr_pct)
-        conditions = {
-            "btc_daily_uptrend": btc_cond,
-            "coin_daily_uptrend": coin_cond,
-            "hourly_uptrend": bool(e20 > e50 and price > e50 and e50 > d["e50"][i - 5]),
-            "recent_pullback": recent_min <= p["pullback_rsi"],
-            "turning_up": bool(price > d["highs"][i - 1] and rv is not None and rv > recent_min + 5),
-            "not_extended": (price - e20) <= p["max_extension_atr"] * d["atr"][i],
-            "rsi_not_hot": rv is not None and rv <= p["max_entry_rsi"],
-            "costs_small_vs_risk": cost <= p["max_cost_share_of_stop"] * stop_pct,
-        }
-        trend_broken = bool(price < e50 and e20 < e50)
-        exit_signal = trend_broken and p["use_trend_exit"]
-        return {"conditions": conditions, "buy": all(conditions.values()), "stop_pct": stop_pct,
-                "trail_atr_pct": atr_pct, "exit_signal": exit_signal, "exit_reason": "trend_exit",
-                "trend_broken": trend_broken, "atr_pct": atr_pct}
 
     if s.startswith("breakout"):
         n, m = int(p["entry_days"]), int(p["exit_days"])
@@ -809,73 +604,37 @@ def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
         prior_low = min(d["dlows"][j - m:j])
         datr_pct = d["datr"][j] / dclose * 100 if dclose else 0.0
         stop_pct = clamp(p["stop_atr_mult"] * datr_pct)
-        conditions = {
-            "btc_daily_uptrend": btc_cond,
-            "coin_daily_uptrend": coin_cond,
-            "new_daily_high": dclose > prior_high,
-            "stronger_than_btc": _stronger_than_btc(d, j, btc_rs_return, p),
-            "fresh_daily_close": bool(new_daily_bar),
-            "costs_small_vs_risk": cost <= p["max_cost_share_of_stop"] * stop_pct,
-        }
+        conditions: dict[str, bool] = {}
+        if p["use_btc_filter"]:
+            conditions["btc_daily_uptrend"] = btc_cond
+        if p["use_coin_daily_filter"]:
+            conditions["coin_daily_uptrend"] = coin_cond
+        conditions["new_daily_high"] = dclose > prior_high
+        if p.get("use_relative_strength"):
+            conditions["stronger_than_btc"] = _stronger_than_btc(d, j, btc_rs_return, p)
+        conditions["costs_small_vs_risk"] = cost <= p["max_cost_share_of_stop"] * stop_pct
         exit_signal = bool(new_daily_bar and dclose < prior_low)
-        return {"conditions": conditions, "buy": all(conditions.values()), "stop_pct": stop_pct,
+        buy = all(conditions.values()) and bool(new_daily_bar)
+        return {"conditions": conditions, "buy": buy, "stop_pct": stop_pct,
                 "trail_atr_pct": datr_pct, "exit_signal": exit_signal, "exit_reason": "channel_exit",
                 "trend_broken": exit_signal, "atr_pct": datr_pct}
 
-    if s.startswith("momentum"):
-        hb = int(p["breakout_hours"])
-        if i < hb + 2:
-            return None
-        e20, e50 = d["e20"][i], d["e50"][i]
-        vols = d["vols"]
-        avg_vol = sum(vols[i - hb:i]) / hb if hb else 0.0
-        stop_pct = clamp(p["stop_atr_mult"] * atr_pct)
-        conditions = {
-            "btc_daily_uptrend": btc_cond,
-            "coin_daily_uptrend": coin_cond,
-            "hourly_uptrend": bool(e20 > e50 and price > e20),
-            "new_24h_high": price > max(d["highs"][i - hb:i]),
-            "volume_spike": avg_vol > 0 and vols[i] >= p["vol_mult"] * avg_vol,
-            "rsi_not_hot": rv is not None and rv <= p["max_entry_rsi"],
-            "costs_small_vs_risk": cost <= p["max_cost_share_of_stop"] * stop_pct,
-        }
-        trend_broken = bool(price < e50)
-        return {"conditions": conditions, "buy": all(conditions.values()), "stop_pct": stop_pct,
-                "trail_atr_pct": atr_pct, "exit_signal": trend_broken, "exit_reason": "trend_exit",
-                "trend_broken": trend_broken, "atr_pct": atr_pct}
-
-    # meanrev
-    e20 = d["e20"][i]
-    stop_pct = clamp(p["stop_atr_mult"] * atr_pct)
-    conditions = {
-        "btc_daily_uptrend": btc_cond,
-        "coin_daily_uptrend": coin_cond,
-        "oversold_rsi": rv is not None and rv <= p["entry_rsi"],
-        "stretched_below_mean": price <= e20 - p["entry_dev_atr"] * d["atr"][i],
-        "costs_small_vs_risk": cost <= p["max_cost_share_of_stop"] * stop_pct,
-    }
-    exit_signal = price >= e20
-    return {"conditions": conditions, "buy": all(conditions.values()), "stop_pct": stop_pct,
-            "trail_atr_pct": atr_pct, "exit_signal": exit_signal, "exit_reason": "mean_reached",
-            "trend_broken": exit_signal, "atr_pct": atr_pct}
+    return None
 
 
+_CONDITION_OK_LABELS = {
+    "btc_daily_uptrend": "BTC i dagsupptrend",
+    "coin_daily_uptrend": "myntet i dagsupptrend",
+    "new_daily_high": "nytt dagshögsta",
+    "stronger_than_btc": "starkare än BTC",
+    "costs_small_vs_risk": "avgifterna små jämfört med risken",
+}
 _CONDITION_LABELS = {
     "btc_daily_uptrend": "BTC är inte i dagsupptrend",
     "coin_daily_uptrend": "myntet är inte i dagsupptrend",
-    "hourly_uptrend": "ingen upptrend på timnivå",
-    "recent_pullback": "ingen rekyl att köpa på",
-    "turning_up": "rekylen har inte vänt upp än",
-    "not_extended": "priset har dragit iväg för långt",
-    "rsi_not_hot": "RSI för högt",
-    "costs_small_vs_risk": "avgifterna är för stora i förhållande till rörelsen",
     "new_daily_high": "inget nytt dagshögsta",
-    "fresh_daily_close": "väntar på dagsstängning",
-    "oversold_rsi": "inte översålt",
-    "stretched_below_mean": "priset är inte tillräckligt långt under snittet",
     "stronger_than_btc": "myntet har inte gått bättre än BTC senaste 30 dagarna",
-    "new_24h_high": "inget nytt 24-timmarshögsta",
-    "volume_spike": "ingen volymökning",
+    "costs_small_vs_risk": "avgifterna är för stora i förhållande till rörelsen",
 }
 
 
@@ -924,9 +683,12 @@ def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dic
     prior_vol = sum(vols[-30:-6]) / max(1, len(vols[-30:-6]))
     vol_ratio = (sum(vols[-6:]) / 6) / prior_vol if prior_vol > 0 else 1.0
 
-    reasons = [k.replace("_", " ") for k, ok in conditions.items() if ok]
-    if ev["exit_signal"]:
+    reasons = [_CONDITION_OK_LABELS.get(k, k.replace("_", " ")) for k, ok in conditions.items() if ok]
+    held = symbol in state.get("positions", {})
+    if ev["exit_signal"] and held:
         action, block = "SÄLJ", None
+    elif ev["exit_signal"]:
+        action, block = "AVVAKTA", "svag: under kanalens lägsta"
     elif ev["buy"]:
         action, block = "KÖP", None
     else:
@@ -946,7 +708,7 @@ def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dic
         "stop_pct": round(ev["stop_pct"], 3), "round_trip_cost_pct": round(p["round_trip_cost_pct"], 3),
         "trend_broken": ev["trend_broken"], "exit_signal": ev["exit_signal"], "exit_reason": ev["exit_reason"],
         "conditions": conditions, "daily_trend": coin_daily,
-        "reasons": reasons, "reason": "; ".join(reasons) if reasons else "inga villkor uppfyllda",
+        "reasons": reasons, "reason": ("Uppfyllt: " + ", ".join(reasons)) if reasons else "inga villkor uppfyllda",
         "block_reason": block,
         "data_source": "Coinbase public candles (closed 1h + 1d)",
         "timeframe": "1h-ljus + dagsljus", "updated_at": utc_now(),
@@ -1078,11 +840,7 @@ def dashboard_signals(signals: list[dict[str, Any]], errors: list[dict[str, str]
         "status": "ok", "version": APP_VERSION, "mode": MODE, "real_orders_enabled": False,
         "updated_at": utc_now(), "count": len(signals), "signals": signals, "errors": errors,
         "prices_sek": {s["symbol"]: round(s["price_usd"] * fx, 6) for s in signals},
-        "market_source": "Coinbase public candles + technical ensemble + CryptoQuant BTC derivatives (when configured)",
-        "cryptoquant": collect_cryptoquant_context(),
-        "sentiment_agent": collect_sentiment() if collect_sentiment else {"status": "unavailable"},
-        "macro_agent": macro_status() if macro_status else {"status": "unavailable"},
-        "agent_stack": ["technical_ensemble", "quant_statistics", "headline_sentiment", "macro_blackout", "cryptoquant", "paper_trade_learning", "hard_risk_guard"],
+        "market_source": "Coinbase public candles (1h + 1d)",
         "fx_usd_sek": fx, "fx_live": fx_live,
     }
     last_scan = result
@@ -1444,31 +1202,14 @@ VARIANT_SETS: dict[str, list[tuple[str, dict[str, Any]]]] = {
         ("Låga avgifter (0,1 %/sida)", {"fee_rate": 0.001, "slippage_pct": 0.1}),
     ],
     "research": [
-        ("Pullback (trend-sälj)", {"strategy": "pullback"}),
-        ("Pullback (låt vinster löpa)", {"strategy": "pullback_hold"}),
-        ("Breakout 20/10 + BTC-filter", {"strategy": "breakout"}),
-        ("Breakout 20/10 utan filter", {"strategy": "breakout", "use_btc_filter": False}),
-        ("Breakout 55/20 + BTC-filter", {"strategy": "breakout", "entry_days": 55, "exit_days": 20}),
-        ("Mean reversion (timme)", {"strategy": "meanrev"}),
-        ("Mean reversion + BTC-filter", {"strategy": "meanrev", "use_btc_filter": True}),
-    ],
-    "btcfilter": [
-        ("Med BTC-filter (nuvarande)", {"strategy": "breakout_slow", "universe": "wide"}),
-        ("Eget trendfilter i stället för BTC", {"strategy": "breakout_slow_own", "universe": "wide"}),
-        ("Eget trendfilter + starkare än BTC", {"strategy": "breakout_slow_rs", "universe": "wide"}),
-        ("Inga filter alls", {"strategy": "breakout_slow", "universe": "wide", "use_btc_filter": False}),
-    ],
-    "momentum": [
-        ("Breakout 55/20, 20 mynt (nuvarande)", {"strategy": "breakout_slow", "universe": "wide"}),
-        ("Momentum timme, 20 mynt", {"strategy": "momentum", "universe": "wide"}),
-        ("Momentum timme, 40 mynt", {"strategy": "momentum", "universe": "max"}),
-        ("Momentum + egen dagstrend, 40 mynt", {"strategy": "momentum_daily", "universe": "max"}),
+        ("Turtle 55/20 eget trendfilter (aktiv)", {"strategy": "breakout_slow_own"}),
+        ("Turtle 55/20 + BTC-filter", {"strategy": "breakout_slow"}),
+        ("Turtle 20/10 + BTC-filter", {"strategy": "breakout"}),
     ],
     "universe": [
-        ("Breakout 20/10, 8 mynt", {"strategy": "breakout", "universe": "core"}),
-        ("Breakout 20/10, 20 mynt", {"strategy": "breakout", "universe": "wide"}),
-        ("Breakout 55/20, 8 mynt", {"strategy": "breakout", "entry_days": 55, "exit_days": 20, "universe": "core"}),
-        ("Breakout 55/20, 20 mynt", {"strategy": "breakout", "entry_days": 55, "exit_days": 20, "universe": "wide"}),
+        ("55/20 eget filter, 8 mynt", {"strategy": "breakout_slow_own", "universe": "core"}),
+        ("55/20 eget filter, 20 mynt", {"strategy": "breakout_slow_own", "universe": "wide"}),
+        ("55/20 eget filter, 40 mynt", {"strategy": "breakout_slow_own", "universe": "max"}),
     ],
 }
 _backtest: dict[str, Any] = {"status": "idle", "progress": "", "started_at": None,
@@ -1773,10 +1514,8 @@ def start_backtest(job: dict[str, Any]) -> bool:
         return True
 
 
-_CUSTOM_KEYS = ("pullback_rsi", "max_entry_rsi", "max_extension_atr", "stop_atr_mult", "min_stop_pct",
-                "max_stop_pct", "breakeven_at_r", "trail_start_r", "trail_atr_mult", "max_hold_hours",
-                "fee_rate", "slippage_pct", "entry_days", "exit_days", "entry_rsi", "entry_dev_atr",
-                "breakout_hours", "vol_mult", "max_entry_rsi")
+_CUSTOM_KEYS = ("stop_atr_mult", "min_stop_pct", "max_stop_pct", "breakeven_at_r", "trail_start_r",
+                "trail_atr_mult", "fee_rate", "slippage_pct", "entry_days", "exit_days")
 
 
 @app.get("/backtest/start")
@@ -1802,18 +1541,6 @@ def backtest_start(request: Request, days: int = 180, end: str | None = None, se
 @app.get("/backtest/research")
 def backtest_research():
     start_backtest({"mode": "research", "set": "research"})
-    return Response(status_code=303, headers={"Location": "/backtest"})
-
-
-@app.get("/backtest/btcfilter")
-def backtest_btcfilter():
-    start_backtest({"mode": "research", "set": "btcfilter"})
-    return Response(status_code=303, headers={"Location": "/backtest"})
-
-
-@app.get("/backtest/momentum")
-def backtest_momentum():
-    start_backtest({"mode": "research", "set": "momentum"})
     return Response(status_code=303, headers={"Location": "/backtest"})
 
 
@@ -1898,10 +1625,8 @@ def backtest_page():
            "<div><a class='btn' href='/backtest/start?days=90'>Testa 90 dagar</a>"
            "<a class='btn' href='/backtest/start?days=180'>Testa 180 dagar</a>"
            "<a class='btn' href='/backtest/start?days=365'>Testa 365 dagar</a>"
-           "<a class='btn btn2' href='/backtest/research'>Jämför alla strategier 2023–nu</a>"
-           "<a class='btn btn2' href='/backtest/universe'>Jämför 8 vs 20 mynt 2023–nu</a>"
-           "<a class='btn btn2' href='/backtest/btcfilter'>Testa utan BTC-filter 2023–nu</a>"
-           "<a class='btn btn2' href='/backtest/momentum'>Testa momentum (timme) 2023–nu</a></div>"]
+           "<a class='btn btn2' href='/backtest/research'>Jämför Turtle-varianterna 2023–nu</a>"
+           "<a class='btn btn2' href='/backtest/universe'>Jämför 8, 20 och 40 mynt 2023–nu</a></div>"]
     if b["status"] == "running":
         out.append(f"<div class='box'>⏳ Pågår: {_html.escape(str(b['progress']))}<br>"
                    "<span class='muted'>Sidan uppdateras automatiskt. Det kan ta upp till 15 minuter.</span></div>")
@@ -2038,8 +1763,8 @@ def api_status():
         snap = equity_snapshot()
         return {
             "status": "online", "version": APP_VERSION,
-            "strategy_model": "learning_ensemble_multitimeframe_balanced_exit_paper",
-            "decision_engine": "technical_ensemble_plus_btc_eth_regime_plus_cryptoquant_plus_closed_trade_learning",
+            "strategy_model": "turtle_breakout_daily_paper",
+            "decision_engine": "donchian_breakout_atr_stop_trailing",
             "claude_enabled": False,
             "learning_symbols": len(state.get("symbol_learning", {})),
             "learning_closed_trades": sum(len(v.get("outcomes", [])) for v in state.get("symbol_learning", {}).values()),
@@ -2195,49 +1920,6 @@ def api_history(limit: int = 500):
     limit = max(1, min(limit, 1000))
     history = state.get("equity_history", [])[-limit:]
     return {"mode": MODE, "real_orders_enabled": False, "count": len(history), "history": history}
-
-
-@app.get("/api/trader-intelligence/status")
-def intelligence_status():
-    return {
-        "enabled": analyze_advanced is not None,
-        "available": analyze_advanced is not None,
-        "message": "Teknisk indikator-ensemble och BTC/ETH-filter; ingen tränad AI-modell påstås.",
-        "model": "adaptive_multitimeframe_cost_aware_paper",
-        "advanced_engine_available": analyze_advanced is not None,
-        "market_context_available": collect_market_signals is not None,
-        "cryptoquant_available": bool(CRYPTOQUANT_API_KEY),
-        "cryptoquant_status_endpoint": "/api/cryptoquant/status",
-        "claude_enabled": False,
-        "decision_engine": "technical_ensemble_plus_btc_eth_regime_plus_cryptoquant_plus_closed_trade_learning",
-        "mode": MODE, "real_orders_enabled": False,
-    }
-
-
-@app.get("/api/trader-intelligence/providers")
-def intelligence_providers():
-    if collect_provider_status is None:
-        return {"mode": MODE, "real_orders_enabled": False, "influences_trades": False,
-                "ready_count": 0, "configured_count": 0, "providers": [],
-                "note": "Provider-diagnostik är inte tillgänglig."}
-    result = collect_provider_status()
-    result["influences_trades"] = False
-    result["mode"] = MODE
-    result["real_orders_enabled"] = False
-    return result
-
-
-@app.get("/api/cryptoquant/status")
-def cryptoquant_status(refresh: bool = False):
-    result = collect_cryptoquant_context(force=refresh)
-    return {**result, "mode": MODE, "real_orders_enabled": False,
-            "cache_seconds": CRYPTOQUANT_CACHE_SECONDS,
-            "api_key_configured": bool(CRYPTOQUANT_API_KEY)}
-
-
-@app.get("/api/news/status")
-def news_status():
-    return {"enabled": False, "available": False, "message": "Nyhetssentiment är inte anslutet.", "mode": MODE}
 
 
 @app.post("/api/paper/start")
