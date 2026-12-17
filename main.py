@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, HTMLResponse, Response
 
 # Claude is intentionally not part of the trading decision path.
 
-APP_VERSION = "57.0.0-lekbot"
+APP_VERSION = "58.0.0-aktiv"
 MODE = "PAPER ONLY"
 REAL_ORDERS_ENABLED = False
 
@@ -508,10 +508,68 @@ STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
         "use_btc_filter": False, "use_coin_daily_filter": True, "max_cost_share_of_stop": 0.4,
     },
 }
+# Aktiv rotation: äg de mynt som stigit mest senaste dygnet, rangordna om var 8:e timme.
+# Byggd för att handla ofta, inte för högsta resultat. Historiktest 2024-2026 med avgifter:
+# median cirka -5 % per 30 dagar. Därför små belopp (50 kr). Slå av med AKTIV=0 i Render.
+ACTIVE_LOOKBACK_HOURS = 24
+ACTIVE_MIN_RISE_PCT = 3.0
+ACTIVE_SLOT_SECONDS = 8 * 3600
+ACTIVE_POSITIONS = 8
+ACTIVE_KEEP_RANK = 11      # säljs först när myntet är sämre än plats 11
+ACTIVE_TRADE_SEK = 50.0
+ACTIVE_MIN_COINS = 15      # rangordna aldrig på ofullständiga data
+STRATEGY_PRESETS["active"] = {
+    "stop_atr_mult": 2.0, "min_stop_pct": 8.0, "max_stop_pct": 8.0,
+    "breakeven_at_r": 1e9, "trail_start_r": 1e9, "trail_atr_mult": 3.0,
+    "max_hold_hours": 1e9, "time_exit_min_r": 0.0,
+    "use_btc_filter": False, "use_coin_daily_filter": False, "max_cost_share_of_stop": 0.4,
+}
 DEFAULT_STRATEGY = "breakout_slow_own"
 STRATEGY = os.getenv("STRATEGY", DEFAULT_STRATEGY).strip().lower()
 if STRATEGY not in STRATEGY_PRESETS:
     STRATEGY = DEFAULT_STRATEGY
+if os.getenv("AKTIV", "1").strip() != "0":
+    STRATEGY = "active"
+if STRATEGY == "active":
+    MAX_OPEN_POSITIONS = ACTIVE_POSITIONS
+    COOLDOWN_SECONDS = 3600
+
+
+def active_slot(now: float) -> int:
+    """Tidpunkten (00, 08, 16 UTC plus en timme, när timljuset har stängt) för senaste rangordningen."""
+    return int((now - 3600) // ACTIVE_SLOT_SECONDS) * ACTIVE_SLOT_SECONDS + 3600
+
+
+def apply_rotation(signals: list[dict[str, Any]], now: float) -> bool:
+    """Rangordnar mynten och sätter köp/sälj. Returnerar True när ett byte ska göras nu."""
+    ranked = sorted((s for s in signals if s.get("rise_24h_pct") is not None),
+                    key=lambda s: s["rise_24h_pct"], reverse=True)
+    slot = active_slot(now)
+    fresh = sum(s.get("bar_time", 0) + CANDLE_SECONDS >= slot for s in ranked)
+    due = float(state.get("active_slot", 0)) < slot and fresh >= ACTIVE_MIN_COINS
+    held = state.get("positions", {})
+    for n, s in enumerate(ranked):
+        s["rank"] = n + 1
+        rising = s["rise_24h_pct"] > ACTIVE_MIN_RISE_PCT
+        s["conditions"] = {"rise_24h": rising, "top_rank": n < ACTIVE_POSITIONS}
+        s["confidence"] = s["score"] = 50 * sum(s["conditions"].values())
+        s["exit_signal"] = s["trend_broken"] = bool(due and n >= ACTIVE_KEEP_RANK)
+        s["exit_reason"] = "rotation"
+        s["reason"] = f"Plats {n + 1} av {len(ranked)}, {s['rise_24h_pct']:+.1f} % på ett dygn"
+        s["reasons"] = [s["reason"]]
+        missing = [_CONDITION_LABELS[k] for k, ok in s["conditions"].items() if not ok]
+        s["signal"], s["block_reason"] = "AVVAKTA", "; ".join(missing) or None
+        if s["symbol"] in held:
+            s["block_reason"] = None
+            if s["exit_signal"]:
+                s["signal"] = "SÄLJ"
+        elif not missing:
+            if due:
+                s["signal"] = "KÖP"
+            else:
+                s["block_reason"] = "väntar på nästa byte"
+    signals.sort(key=lambda s: s.get("rank", 999))
+    return due
 
 
 def strategy_params(overrides: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -611,6 +669,12 @@ def evaluate(d: dict[str, Any], i: int, j: int, btc_ok: bool, p: dict[str, Any],
     clamp = lambda x: max(p["min_stop_pct"], min(p["max_stop_pct"], x))
     s = p["strategy"]
 
+    if s == "active":  # köp och sälj avgörs i apply_rotation, som jämför alla mynt
+        price = d["closes"][i]
+        return {"conditions": {"rise_24h": False}, "buy": False, "stop_pct": p["min_stop_pct"],
+                "trail_atr_pct": p["min_stop_pct"] / 2, "exit_signal": False, "exit_reason": "rotation",
+                "trend_broken": False, "atr_pct": d["atr"][i] / price * 100 if price else 0.0}
+
     if s.startswith("breakout"):
         n, m = int(p["entry_days"]), int(p["exit_days"])
         if j < max(n, m, 20) + 1:
@@ -646,6 +710,8 @@ _CONDITION_OK_LABELS = {
     "costs_small_vs_risk": "avgifterna små jämfört med risken",
 }
 _CONDITION_LABELS = {
+    "rise_24h": "har inte stigit 3 % på ett dygn",
+    "top_rank": "är inte bland de 8 starkaste",
     "btc_daily_uptrend": "BTC är inte i dagsupptrend",
     "coin_daily_uptrend": "myntet är inte i dagsupptrend",
     "new_daily_high": "inget nytt dagshögsta",
@@ -674,6 +740,13 @@ def daily_trend(symbol: str) -> dict[str, Any]:
     return {"ok": bool(rising and above), "close": closes[-1], "ema50": round(e50[-1], 10),
             "ema50_rising": rising, "close_above_ema50": above, "samples": len(closes),
             "reason": "dagstrend upp" if rising and above else "dagstrenden är inte uppåtriktad"}
+
+
+def _rise_24h(hourly: list[list[float]]) -> float | None:
+    """Ändring senaste 24 timmarna, räknad på klockslag så att saknade ljus inte förskjuter."""
+    target = hourly[-1][0] - ACTIVE_LOOKBACK_HOURS * 3600
+    base = next((r[4] for r in reversed(hourly) if r[0] <= target), None)
+    return round(pct_change(hourly[-1][4], base), 3) if base else None
 
 
 def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -724,6 +797,7 @@ def analyze_market(symbol: str, btc_regime: dict[str, Any] | None = None) -> dic
         "stop_pct": round(ev["stop_pct"], 3), "round_trip_cost_pct": round(p["round_trip_cost_pct"], 3),
         "trend_broken": ev["trend_broken"], "exit_signal": ev["exit_signal"], "exit_reason": ev["exit_reason"],
         "conditions": conditions, "daily_trend": coin_daily,
+        "bar_time": int(hourly[i][0]), "rise_24h_pct": _rise_24h(hourly),
         "reasons": reasons, "reason": ("Uppfyllt: " + ", ".join(reasons)) if reasons else "inga villkor uppfyllda",
         "block_reason": block,
         "data_source": "Coinbase public candles (closed 1h + 1d)",
@@ -839,7 +913,7 @@ def sell_paper(symbol: str, price_usd: float, fx: float, reason: str) -> tuple[b
     reason_sv = {
         "paper_auto_stop_loss": "stopp-loss", "paper_auto_trailing_stop": "följande stopp",
         "paper_auto_channel_exit": "under kanalens lägsta", "paper_auto_trend_exit": "trenden bröts",
-        "paper_auto_mean_reached": "tillbaka vid snittet", "paper_auto_time_exit": "tidsgräns",
+        "paper_auto_rotation": "bytt mot starkare mynt", "paper_auto_mean_reached": "tillbaka vid snittet", "paper_auto_time_exit": "tidsgräns",
     }.get(reason, reason)
     ret_pct = pnl / max(1e-9, float(pos.get("cost_sek", 0))) * 100
     notify(f"SÄLJ {symbol} (papper): {pnl:+.2f} kr",
@@ -889,6 +963,8 @@ def run_scan() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
     signals.sort(key=lambda item: (item.get("confidence", 0), item.get("momentum_1h_pct", 0)), reverse=True)
     if not signals:
         raise RuntimeError("Ingen marknadsdata tillgänglig: " + "; ".join(e["symbol"] + ": " + e["error"] for e in errors[:5]))
+    if STRATEGY == "active":
+        apply_rotation(signals, time.time())
     return signals, errors
 
 
@@ -953,6 +1029,8 @@ def run_cycle() -> dict[str, Any]:
         try:
             signals, errors = run_scan()
             fx, _ = get_fx_usd_sek()
+            slot_now = active_slot(time.time())
+            rotate = STRATEGY == "active" and apply_rotation(signals, time.time())
 
             # Exits first, independent of the risk halt (a halt must never block selling).
             manage_open_positions(signals, fx)
@@ -970,7 +1048,10 @@ def run_cycle() -> dict[str, Any]:
 
             if state.get("auto_enabled") and not state.get("risk_halt"):
                 candidates = [s for s in signals if s["signal"] == "KÖP" and s["symbol"] not in state.get("positions", {})]
-                candidates.sort(key=lambda s: (s["confidence"], -s.get("rsi_14", 50)), reverse=True)
+                if STRATEGY == "active":
+                    candidates.sort(key=lambda s: s["rank"])
+                else:
+                    candidates.sort(key=lambda s: (s["confidence"], -s.get("rsi_14", 50)), reverse=True)
                 for s in candidates:
                     if len(state.get("positions", {})) >= MAX_OPEN_POSITIONS:
                         break
@@ -983,10 +1064,14 @@ def run_cycle() -> dict[str, Any]:
                     risk_sized_amount = risk_budget / ((stop_pct + ROUND_TRIP_COST_PCT) / 100.0)
                     amount = min(MAX_TRADE_SEK, MAX_POSITION_SEK, risk_sized_amount,
                                  float(state.get("cash_sek", 0)) / (1 + FEE_RATE))
+                    if STRATEGY == "active":
+                        amount = min(amount, ACTIVE_TRADE_SEK)
                     if amount >= 10:
                         buy_paper(s["symbol"], amount, s["price_usd"], fx, "paper_auto_entry",
                                   stop_pct=stop_pct, atr_pct=s.get("atr_pct"))
 
+            if rotate:
+                state["active_slot"] = slot_now
             state["last_success"] = utc_now()
             state["last_error"] = None
             state["cycle_count"] = int(state.get("cycle_count", 0)) + 1
@@ -1213,7 +1298,7 @@ def api_performance():
 # ---------------------------------------------------------------------------
 VARIANT_SETS: dict[str, list[tuple[str, dict[str, Any]]]] = {
     "standard": [
-        ("Aktiv strategi", {}),
+        ("Turtle 55/20" if STRATEGY == "active" else "Aktiv strategi", {}),
         ("Utan BTC-filter", {"use_btc_filter": False}),
         ("Låga avgifter (0,1 %/sida)", {"fee_rate": 0.001, "slippage_pct": 0.1}),
     ],
@@ -1460,6 +1545,8 @@ def run_backtest(days: int, end_ts: int | None = None, variant_set: str = "stand
     results = []
     for n, (name, overrides) in enumerate(variants, 1):
         _backtest["progress"] = f"{label}Simulerar {n}/{len(variants)}: {name}"
+        if STRATEGY == "active" and "strategy" not in overrides:
+            overrides = {"strategy": DEFAULT_STRATEGY, **overrides}  # rotationen kan inte simuleras här
         p = strategy_params(overrides)
         uni = str(overrides.get("universe", UNIVERSE))
         subset = {s: prepared[s] for s in universe_symbols(uni) if s in prepared}
