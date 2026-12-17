@@ -166,7 +166,7 @@ main{flex:1;min-height:0;width:100%;display:flex;flex-direction:column}
 <div class="head">
 <div>
 <h1>AI Crypto Trader</h1>
-<p class="muted">Trendföljande bot · Turtle-regler · handlar med låtsaspengar</p>
+<p class="muted">Byter till de starkaste mynten var 8:e timme · handlar med låtsaspengar</p>
 </div>
 <span class="statuspill"><span class="dot"></span>PAPER ONLY — INGA RIKTIGA ORDER</span>
 </div>
@@ -488,7 +488,7 @@ return '<div class="poscard"><div class="poshead"><span class="coin">'+esc(p.sym
 '<div><div class="label">Köppris</div>'+price(p.entry_price_sek)+'</div><div><div class="label">Pris nu</div>'+price(p.current_price_sek)+'</div>'+
 '<div><div class="label">'+(p.stop_is_profit?'Stopp (låser vinst)':'Stopp-loss')+'</div><span class="'+(p.stop_is_profit?'positive':'warning')+'">'+price(p.stop_price_sek)+'</span></div></div>'+
 '<div class="sigmeta" style="margin-top:7px">Stoppen ligger '+(p.stop_distance_pct!=null?p.stop_distance_pct.toLocaleString('sv-SE',{maximumFractionDigits:1})+' %':'—')+' under nuvarande pris'+(p.stop_is_profit?' och låser in vinst':'')+'</div></div>';
-}).join('')||'<div class="empty">Inga öppna innehav. Boten köper när ett mynt uppfyller alla villkor.</div>';
+}).join('')||'<div class="empty">Inga öppna innehav. Boten köper vid nästa byte om något mynt stigit minst 3 % på ett dygn.</div>';
 }
 
 function renderNearBuy(o){
